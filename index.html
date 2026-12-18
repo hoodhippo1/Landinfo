@@ -128,7 +128,9 @@ const M2FT=3.28084, MI2M=1609.344;
 const num=v=>v==null||v===''||!isFinite(+v)?null:+v;
 const fmt=(v,d=1)=>num(v)==null?null:(+v).toLocaleString('en-US',{maximumFractionDigits:d});
 const ymd=v=>{if(v==null||v==='')return null;const d=new Date(typeof v==='number'?v:(/^\d+$/.test(v)?+v:v));return isNaN(d)?String(v):d.toISOString().slice(0,10)};
-const yrsAgo=v=>{const d=new Date(typeof v==='number'?v:v);return isNaN(d)?null:(Date.now()-d)/3.15576e10};
+const yrsAgo=v=>{if(v==null||v===''||v===0)return null;const d=new Date(v);return isNaN(d)?null:(Date.now()-d)/3.15576e10};
+const pos=v=>{const n=num(v);return n!=null&&n>0?n:null};
+async function pool(items,n,fn){const out=new Array(items.length);let i=0;await Promise.all(Array.from({length:Math.min(n,items.length)},async()=>{while(i<items.length){const k=i++;try{out[k]=await fn(items[k])}catch(e){try{await new Promise(r=>setTimeout(r,700));out[k]=await fn(items[k])}catch(e2){out[k]=null}}}}));return out}
 const TAGS={ENTERED:'user input',MEASURED:'field measurement reported by the agency',MAPPED:'from a published map or GIS layer',MODELED:'derived dataset such as a DEM',REPORTED:'reported in a registry or by a driller, not verified',CALCULATED:'computed by this tool from retrieved data',INTERPRETED:'screening-level interpretation by this tool'};
 
 /* ---------- network ---------- */
@@ -151,19 +153,19 @@ async function agsLayers(svc){
  if(j.error)throw new Error(j.error.message||'service error');
  return j.layers||[];
 }
-async function agsQuery(layer,{lat,lon,miles=0,outFields='*',geom=true,where='1=1',extra={}}){
+async function agsQuery(layer,{lat,lon,miles=0,outFields='*',geom=true,where='1=1',extra={},ms=30000}){
  const p={f:'json',where,geometry:{x:lon,y:lat,spatialReference:{wkid:4326}},geometryType:'esriGeometryPoint',inSR:4326,spatialRel:'esriSpatialRelIntersects',outFields,returnGeometry:geom,outSR:4326,...extra};
  if(miles>0){p.distance=miles;p.units='esriSRUnit_StatuteMile'}
  const url=layer+'/query?'+qs(p);
- const j=await getJSON(url);
+ const j=await getJSON(url,{},ms);
  if(j.error)throw new Error('service error: '+(j.error.message||'')+' '+((j.error.details||[]).join(' ')));
  return {url,features:j.features||[],exceeded:!!j.exceededTransferLimit};
 }
-async function radiusAll(svc,ctx,miles,filter=()=>true,extra={}){
+async function radiusAll(svc,ctx,miles,filter=()=>true,extra={},ms=30000){
  const L=await agsLayers(svc);
  const fl=L.filter(l=>!l.subLayerIds&&!/group/i.test(l.type||'')&&filter(l));
  const out=[],errs=[];
- await Promise.all(fl.map(async l=>{try{out.push({layer:l,...await agsQuery(svc+'/'+l.id,{lat:ctx.lat,lon:ctx.lon,miles,extra})})}catch(e){errs.push(e)}}));
+ await Promise.all(fl.map(async l=>{const q=()=>agsQuery(svc+'/'+l.id,{lat:ctx.lat,lon:ctx.lon,miles,extra,ms});try{out.push({layer:l,...await q()})}catch(e){try{out.push({layer:l,...await q()})}catch(e2){errs.push(e2)}}}));
  if(!out.length&&errs.length)throw errs[0];
  return out;
 }
@@ -227,7 +229,7 @@ class Sec{
  status(){return this.fails===0?'done':this.hits>0?'partial':'failed'}
 }
 
-function aliquot(s){if(!s)return null;const t=String(s).toUpperCase().replace(/\s/g,'');if(/^((NE|NW|SE|SW))+$/.test(t)){const q=t.match(/../g);return q.map(x=>x+'¼').join(' ')+' (the '+q.map(x=>x+' quarter').join(' of the ')+')'}return String(s)}
+function aliquot(s){if(!s)return null;const t=String(s).toUpperCase().replace(/\s/g,'');const lt=t.match(/^L(?:OT)?(\d+)$/);if(lt)return 'Lot '+lt[1]+' (government lot)';if(/^((NE|NW|SE|SW))+$/.test(t)){const q=t.match(/../g);return q.map(x=>x+'¼').join(' ')+' (the '+q.map(x=>x+' quarter').join(' of the ')+')'}return String(s)}
 /* ---------- state registry ---------- */
 const SUPPORTED=['AZ','CA','NV','NM'];
 const STATE_LINKS={
@@ -274,6 +276,11 @@ async function locate(ctx){
   ctx.stateAuto=st?pick(st,['STUSAB']):null;ctx.stateName=st?pick(st,['NAME']):null;
   ctx.locSrc={agency:'U.S. Census Bureau',dataset:'TIGERweb State and County boundaries',url:rc.url};
  }catch(e){ctx.locErr=e}
+ try{
+  const ai='https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/AIANNHA/MapServer';
+  const L=(await agsLayers(ai)).filter(l=>!l.subLayerIds&&!/label/i.test(l.name)&&/reservation|trust|tribal|indian|alaska|hawaiian/i.test(l.name));
+  for(const l of L){const r=await agsQuery(ai+'/'+l.id,{lat:ctx.lat,lon:ctx.lon,geom:false});const a=r.features[0]?.attributes;if(a){ctx.tribal=pick(a,['NAME','BASENAME']);ctx.tribalSrc=r.url;break}}
+ }catch(e){}
  ctx.state=ctx.stateOverride||ctx.stateAuto||null;
 }
 function parcelGeom(s,rings){
@@ -309,6 +316,7 @@ async function secIdent(ctx){
  if(ctx.addr)s.kv('Address as entered',ctx.addr,'ENTERED');
  if(ctx.locErr)s.fail('County and state (Census TIGERweb)',ctx.locErr,{agency:'U.S. Census Bureau',url:'https://tigerweb.geo.census.gov'});
  else{s.kv('County',ctx.countyName,'MAPPED').kv('State',ctx.stateName,'MAPPED');s.source(ctx.locSrc)}
+ if(ctx.tribal){s.kv('Tribal land',ctx.tribal,'MAPPED','Census tribal boundary. Tribal, federal (EPA, BIA) and tribal environmental programs may apply instead of state programs.');s.source({agency:'U.S. Census Bureau',dataset:'TIGERweb American Indian, Alaska Native and Native Hawaiian Areas',url:ctx.tribalSrc})}
  if(ctx.stateOverride&&ctx.stateOverride!==ctx.stateAuto)s.warn('State-specific sources were run for '+ctx.stateOverride+' because you selected it'+(ctx.stateAuto?'; the coordinates map to '+ctx.stateAuto+'.':'.'));
  if(ctx.state&&!SUPPORTED.includes(ctx.state))s.warn('State-specific sources are set up for Arizona, California, Nevada and New Mexico. This point is in '+(ctx.stateName||ctx.state)+', so this report uses federal sources only.');
  if(!ctx.state)s.warn('The state could not be determined, so state-specific sources were skipped. Pick the state on the form and run again.');
@@ -342,10 +350,11 @@ async function secIdent(ctx){
  if(!got&&ctx.rgKey){
   try{await regridParcel(ctx,s);got=true}
   catch(e){s.fail('Parcel (Regrid)',e,{agency:'Regrid',manual:'https://app.regrid.com'})}
- }else if(!got&&!P){
-  s.warn('No built-in parcel service for '+(ctx.countyName||'this county')+'. Add your Regrid token under Settings to cover every county, paste the county\'s parcel layer, or check the county assessor\'s website.');
-  s.lim.push('Parcel/APN not retrieved automatically for this county.');
+ }else if(!got){
+  s.warn((P?'The county service returned no parcel here.':'No built-in parcel service for '+(ctx.countyName||'this county')+'.')+' Add your Regrid token under Settings to try Regrid, paste the county\'s parcel layer, or check the county assessor\'s website.');
+  s.lim.push('Parcel/APN not retrieved for this location.');
  }
+ if(!got&&ctx.tribal)s.note('This point is within '+ctx.tribal+'. County assessors generally do not map parcels on tribal trust land; land records there are held by the tribe and the Bureau of Indian Affairs.');
  if(got)s.note('Owner names and mailing addresses are left out of this report. Look them up on the assessor\'s site or in Regrid if your scope needs them.'+(P&&P.portal?' '+P.portal:''));
 
  s.h('Public Land Survey System (PLSS)');
@@ -358,7 +367,7 @@ async function secIdent(ctx){
   const A={};let url=null;
   res.forEach(r=>{if(r.features[0]){Object.entries(r.features[0].attributes).forEach(([k,v])=>{if(v!=null&&String(v).trim()!==''&&A[k]==null)A[k]=v});url=url||r.url}});
   if(!url)throw new Error('no PLSS polygon at this point (parts of California are Spanish/Mexican land grants without PLSS sections)');
-  const twp=pick(A,['TWNSHPLAB']),mer=pick(A,['PRINMER']),sec=pick(A,['FRSTDIVNO','FRSTDIVLAB']),q=pick(A,['SECDIVLAB','QQSEC']);
+  const twp0=pick(A,['TWNSHPLAB']),twp=twp0&&/^\d+\s*[NS]\s+\d+\s*[EW]$/i.test(String(twp0).trim())?String(twp0).trim().replace(/^(\d+\s*[NS])\s+(\d+\s*[EW])$/i,'T$1 R$2').replace(/\s+(?=[NSEW])/g,''):twp0,mer=pick(A,['PRINMER']),sec=pick(A,['FRSTDIVNO','FRSTDIVLAB']),q=pick(A,['SECDIVLAB','QQSEC']);
   s.kv('Principal meridian',mer,'MAPPED').kv('Township and range',twp,'MAPPED').kv('Section',sec,'MAPPED').kv('Quarter / aliquot part',aliquot(q),'MAPPED');
   if(twp||sec)s.kv('Calculated PLSS location',[q?aliquot(q).split(' (')[0]:null,sec?'Section '+parseInt(sec,10):null,twp,mer].filter(Boolean).join(', '),'CALCULATED','Point-in-polygon against BLM CadNSDI. Not a verified legal description; use the deed or a survey for that.');
   const id=pick(A,['PLSSID']);if(id)s.kv('BLM PLSS ID',id,'MAPPED');
@@ -383,9 +392,9 @@ async function secElev(ctx){
   const res=pick(c.j,['resolution']);
   s.kv('Dataset','USGS 3D Elevation Program (3DEP), best available DEM at this point'+(res!=null?'; reported resolution '+res+' m':''),'MODELED');
   s.source({agency:'U.S. Geological Survey',dataset:'Elevation Point Query Service (3DEP)',url:c.url,detail:'CRS of query: WGS84 (EPSG:4326).'});
-  const D=[0,45,90,135,180,225,270,315],R=[150,400],jobs=[];
-  R.forEach(r=>D.forEach(d=>{const x=r*Math.sin(d*Math.PI/180),y=r*Math.cos(d*Math.PI/180);const [la,lo]=ll(x,y);jobs.push(epqs(la,lo).then(o=>({x,y,r,d,z:o.v})))}));
-  const pts=(await Promise.allSettled(jobs)).filter(p=>p.status==='fulfilled').map(p=>p.value);
+  const D=[0,45,90,135,180,225,270,315],R=[150,400],spots=[];
+  R.forEach(r=>D.forEach(d=>spots.push({r,d,x:r*Math.sin(d*Math.PI/180),y:r*Math.cos(d*Math.PI/180)})));
+  const pts=(await pool(spots,3,async p=>{const [la,lo]=ll(p.x,p.y);const o=await epqs(la,lo);return {...p,z:o.v}})).filter(Boolean);
   if(pts.length>=6){
    const all=[{x:0,y:0,z:c.v,r:0,d:0},...pts];
    const pl=plane(all.map(p=>[p.x,p.y,p.z]));
@@ -404,7 +413,7 @@ async function secElev(ctx){
     s.kv('Local position',dz>4?'Site is higher than its surroundings ('+fmt(dz,1)+' ft above the 150 m ring average): local high or ridge':dz<-4?'Site is lower than its surroundings ('+fmt(-dz,1)+' ft below the 150 m ring average): possible local low or depression':'No pronounced local high or depression at this sampling scale ('+(dz>=0?'+':'')+fmt(dz,1)+' ft vs. 150 m ring)','CALCULATED')}
    const tr=(a,b)=>{const g=d=>pts.find(p=>p.d===d.d&&p.r===d.r);const seq=[{d:a,r:400},{d:a,r:150},null,{d:b,r:150},{d:b,r:400}];return seq.map(q=>q?g(q):{z:c.v}).map(p=>p?fmt(p.z*M2FT,0):'n/a')};
    s.table(['Transect','400 m','150 m','Site','150 m','400 m'],[['W → E',...tr(270,90)],['S → N',...tr(180,0)],['SW → NE',...tr(225,45)],['NW → SE',...tr(315,135)]],'Elevation profiles (ft AMSL) from 3DEP point samples. CALCULATED.');
-  }else s.note('Not enough surrounding samples returned to calculate slope.');
+  }else s.note('Only '+pts.length+' of 16 surrounding elevation samples came back from USGS, which is not enough to calculate slope. Run the report again in a minute.');
  }catch(e){s.fail('Elevation (USGS 3DEP point query)',e,{agency:'U.S. Geological Survey',url:'https://epqs.nationalmap.gov/v1/docs',manual:'https://apps.nationalmap.gov/viewer/'})}
  return s;
 }
@@ -472,7 +481,7 @@ ORDER BY c.comppct_r DESC, c.cokey, h.hzdept_r`),
 }
 
 /* ---------- 4. geology ---------- */
-const EPOCHS=[[0.0117,'Holocene','Quaternary'],[2.58,'Pleistocene','Quaternary'],[5.333,'Pliocene','Neogene'],[23.03,'Miocene','Neogene'],[33.9,'Oligocene','Paleogene'],[56,'Eocene','Paleogene'],[66,'Paleocene','Paleogene'],[145,null,'Cretaceous'],[201.4,null,'Jurassic'],[251.9,null,'Triassic'],[298.9,null,'Permian'],[323.2,null,'Pennsylvanian'],[358.9,null,'Mississippian'],[419.2,null,'Devonian'],[443.8,null,'Silurian'],[485.4,null,'Ordovician'],[538.8,null,'Cambrian'],[2500,null,'Proterozoic'],[4031,null,'Archean']];
+const EPOCHS=[[0.0117,'Holocene','Quaternary'],[2.59,'Pleistocene','Quaternary'],[5.333,'Pliocene','Neogene'],[23.03,'Miocene','Neogene'],[33.9,'Oligocene','Paleogene'],[56,'Eocene','Paleogene'],[66,'Paleocene','Paleogene'],[145,null,'Cretaceous'],[201.4,null,'Jurassic'],[251.9,null,'Triassic'],[298.9,null,'Permian'],[323.2,null,'Pennsylvanian'],[358.9,null,'Mississippian'],[419.2,null,'Devonian'],[443.8,null,'Silurian'],[485.4,null,'Ordovician'],[538.8,null,'Cambrian'],[2500,null,'Proterozoic'],[4031,null,'Archean']];
 const ageName=ma=>{ma=num(ma);if(ma==null)return null;const e=EPOCHS.find(x=>ma<=x[0]+1e-9)||EPOCHS[EPOCHS.length-1];return e[1]?e[1]+' Epoch ('+e[2]+' Period)':e[2]};
 async function macro(lat,lon){const url='https://macrostrat.org/api/v2/geologic_units/map?lat='+lat.toFixed(6)+'&lng='+lon.toFixed(6);const j=await getJSON(url);return {url,data:(j.success&&j.success.data)||[]}}
 async function secGeo(ctx){
@@ -485,36 +494,43 @@ async function secGeo(ctx){
   try{const j=await getJSON('https://macrostrat.org/api/v2/defs/sources?source_id='+ids.join(','));((j.success&&j.success.data)||[]).forEach(x=>srcs[x.source_id]=x)}catch(e){}
   const order={large:0,medium:1,small:2,tiny:3};
   const units=g.data.map(d=>({d,src:srcs[d.source_id]||{}})).sort((a,b)=>(order[a.src.scale]??5)-(order[b.src.scale]??5));
-  units.forEach((u,i)=>{
-   const d=u.d,src=u.src;
-   s.h(i===0?'Mapped unit at the coordinates (most detailed map available)':'Same point on a smaller-scale map');
-   const nm=pick(d,['name'])||pick(d,['strat_name']);
-   const t=num(d.t_age??d.t_int_age),b=num(d.b_age??d.b_int_age);
-   const interval=pick(d,['best_int_name'])||[pick(d,['b_int_name']),pick(d,['t_int_name'])].filter(Boolean).filter((v,k,a)=>a.indexOf(v)===k).join(' to ');
-   const abbr=pick(d,['map_unit_name','unit_abbre','label']);
-   const ref=src.name?(src.name+(src.ref_title&&src.ref_title!==src.name?', '+src.ref_title:'')+(src.authors?', '+src.authors:'')+(src.ref_year?' ('+src.ref_year+')':'')):'Macrostrat source '+d.source_id;
-   s.kv('Unit name',nm,'MAPPED');
-   if(abbr)s.kv('Unit abbreviation',abbr,'MAPPED');
-   const sn=pick(d,['strat_name']);if(sn&&sn!==nm)s.kv('Formation / stratigraphic name',sn,'MAPPED');
-   s.kv('Age (as mapped)',interval||null,'MAPPED');
-   if(t!=null||b!=null)s.kv('Age range',(b!=null?fmt(b,3):'?')+' to '+(t!=null?fmt(t,3):'?')+' million years','MAPPED');
-   if(b!=null)s.kv('Period / epoch of oldest age',ageName(b),'CALCULATED','From the mapped age range and the ICS 2023 time scale.');
-   s.kv('Lithology',pick(d,['lith']),'MAPPED');
-   s.kv('Published description',pick(d,['descrip']),'MAPPED');
-   const cm=pick(d,['comments']);if(cm)s.kv('Map comments',cm,'MAPPED');
-   s.kv('Map source',ref,'MAPPED');
-   if(src.scale||src.ref_year)s.kv('Map scale / year',[src.scale?src.scale+' scale category':null,src.ref_year].filter(Boolean).join(', '),'MAPPED');
-   if(src.url)s.kv('Original map link',src.url,'MAPPED');
-   if(i===0){
-    ctx.kf.geo=abbr||nm;
-    const lith=pick(d,['lith'])||pick(d,['descrip'])||'(no lithology given)';
-    s.p('The property is mapped as being underlain by the '+(sn||nm)+', dating to the '+(interval||ageName(b)||'(age not given)')+'. The unit is described as consisting primarily of '+String(lith).replace(/\.$/,'').toLowerCase()+', according to '+ref+'.','MAPPED');
-    s.warn('This is mapped surface geology. It does not establish the subsurface stratigraphy, unit thickness or depth to bedrock beneath the property. Only boring logs or well logs document those.');
-   }
-  });
+  const refOf=src=>{if(!src.name&&!src.ref_title)return null;const t=String(src.ref_title||'');let r=t.length>String(src.name||'').length?t:(src.name||t);if(src.authors&&!r.includes(String(src.authors).split(',')[0]))r=src.authors+', '+r;if(src.ref_year&&!r.includes(String(src.ref_year)))r+=' ('+src.ref_year+')';return r.replace(/\.\s*$/,'')};
+  const scaleOf=src=>{const m=String((src.ref_title||'')+' '+(src.name||'')).match(/scale\s*1\s*:\s*[\d,]+/i);return m?m[0].replace(/\s+/g,' '):(src.scale?src.scale+' scale category':null)};
+  const parseLith=x=>{const m=String(x||'').match(/Major:\{([^}]*)\}(?:,\s*Minor:\{([^}]*)\})?/i);const and=a=>a.length>1?a.slice(0,-1).join(', ')+' and '+a[a.length-1]:(a[0]||'');if(m){const sp=v=>String(v||'').split(',').map(t=>t.trim()).filter(Boolean);return and(sp(m[1]))+(m[2]&&sp(m[2]).length?', with lesser '+and(sp(m[2])):'')}return String(x||'').trim()};
+  const u0=units[0],d0=u0.d,src0=u0.src;
+  const nm=pick(d0,['name'])||pick(d0,['strat_name']),sn=pick(d0,['strat_name']);
+  const t=num(d0.t_age??d0.t_int_age),b=num(d0.b_age??d0.b_int_age);
+  const interval=pick(d0,['best_int_name'])||[pick(d0,['b_int_name']),pick(d0,['t_int_name'])].filter(Boolean).filter((v,k,a)=>a.indexOf(v)===k).join(' to ');
+  const abbr=pick(d0,['map_unit_name','unit_abbre','label']);
+  const ref0=refOf(src0)||('Macrostrat source '+d0.source_id);
+  s.h('Mapped unit at the coordinates (most detailed map available)');
+  s.kv('Unit name',nm,'MAPPED');
+  if(abbr)s.kv('Unit abbreviation',abbr,'MAPPED');
+  if(sn&&sn!==nm)s.kv('Formation / stratigraphic name',sn,'MAPPED');
+  s.kv('Age (as mapped)',interval||null,'MAPPED');
+  if(t!=null||b!=null)s.kv('Age range',(b!=null?fmt(b,3):'?')+' to '+(t!=null?fmt(t,3):'?')+' million years','MAPPED');
+  if(b!=null)s.kv('Period / epoch of oldest age',ageName(b),'CALCULATED','From the mapped age range and the ICS time scale.');
+  s.kv('Lithology',pick(d0,['lith']),'MAPPED');
+  s.kv('Published description',pick(d0,['descrip']),'MAPPED');
+  const cm=pick(d0,['comments']);if(cm)s.kv('Map comments',cm,'MAPPED');
+  s.kv('Map source',ref0,'MAPPED');
+  s.kv('Map scale / year',[scaleOf(src0),src0.ref_year].filter(Boolean).join(', ')||null,'MAPPED');
+  if(src0.url)s.kv('Original map link',src0.url,'MAPPED');
+  ctx.kf.geo=abbr||nm;
+  const lc=[u0,...units.slice(1).filter(u=>norm(u.d.name)===norm(nm))].map(u=>({u,t:parseLith(pick(u.d,['lith']))})).filter(x=>x.t);
+  const good=lc.find(x=>x.t.split(/\s+/).length>=2);
+  const desc1=String(pick(d0,['descrip'])||'').split(/(?<=\.)\s/)[0].replace(/\.$/,'').trim();
+  const lithTxt=good?'consists primarily of '+good.t.toLowerCase():desc1?'is described as '+desc1.charAt(0).toLowerCase()+desc1.slice(1):'consists primarily of '+((lc[0]&&lc[0].t.toLowerCase())||'(no lithology given)');
+  const via=good&&good.u!==u0?' (lithology as attributed in '+(refOf(good.u.src)||'a regional compilation')+')':'';
+  s.p('The property is mapped as being underlain by the '+(sn||nm)+', dating to the '+(interval||ageName(b)||'(age not given)')+'. The unit '+lithTxt+', according to '+ref0+via+'.','MAPPED');
+  s.warn('This is mapped surface geology. It does not establish the subsurface stratigraphy, unit thickness or depth to bedrock beneath the property. Only boring logs or well logs document those.');
+  if(units.length>1){
+   s.h('Same point on smaller-scale maps');
+   s.table(['Map source','Scale','Unit','Age','Lithology','Link'],units.slice(1).map(u=>[refOf(u.src)||('Macrostrat source '+u.d.source_id),scaleOf(u.src),pick(u.d,['name']),pick(u.d,['best_int_name'])||[pick(u.d,['b_int_name']),pick(u.d,['t_int_name'])].filter(Boolean).join(' to '),parseLith(pick(u.d,['lith'])),u.src.url||'']),'Regional compilations covering the same point, for context. MAPPED.');
+  }
   s.source({agency:'Macrostrat (University of Wisconsin–Madison), serving USGS / AZGS published maps',dataset:'Geologic map units by point',url:g.url,detail:'Macrostrat is an academic aggregator. Cite the original map source listed for each unit. Also check USGS NGMDB (https://ngmdb.usgs.gov/mapview/) and AZGS (https://azgs.arizona.edu).'});
   const rr=Math.min(ctx.r,1);
-  const ring=await Promise.allSettled([0,45,90,135,180,225,270,315].map(dg=>{const m=rr*MI2M;const [la,lo]=ll(m*Math.sin(dg*Math.PI/180),m*Math.cos(dg*Math.PI/180));return macro(la,lo).then(x=>({dg,x}))}));
+  const ring=(await pool([0,45,90,135,180,225,270,315],3,async dg=>{const m=rr*MI2M;const [la,lo]=ll(m*Math.sin(dg*Math.PI/180),m*Math.cos(dg*Math.PI/180));return {dg,x:await macro(la,lo)}})).filter(Boolean).map(value=>({status:'fulfilled',value}));
   const here=new Set(g.data.map(d=>d.name));const nb={};
   ring.filter(x=>x.status==='fulfilled').forEach(({value:{dg,x}})=>{const d=x.data.map(d=>({d,o:order[(srcs[d.source_id]||{}).scale]??5})).sort((a,b)=>a.o-b.o)[0];if(d&&!here.has(d.d.name)){(nb[d.d.name]=nb[d.d.name]||{d:d.d,dirs:[]}).dirs.push(compass(dg))}});
   const nbl=Object.values(nb);
@@ -526,7 +542,7 @@ async function secGeo(ctx){
  s.h('Faults');
  const qf='https://earthquake.usgs.gov/arcgis/rest/services/haz/Qfaults/MapServer';
  try{
-  const res=await radiusAll(qf,ctx,5,l=>!l.geometryType||/polyline/i.test(l.geometryType),{maxAllowableOffset:0.0001});
+  const res=await radiusAll(qf,ctx,5,l=>!l.geometryType||/polyline/i.test(l.geometryType),{maxAllowableOffset:0.001},60000);
   const seen={};
   res.forEach(r=>r.features.forEach(f=>{
    const a=f.attributes,n=near(f.geometry);if(!n)return;
@@ -556,6 +572,7 @@ async function layerRadius(url,ctx,opts={}){
 }
 async function firstPointLayer(svc){const L=await agsLayers(svc);const l=L.find(l=>!l.subLayerIds&&(!l.geometryType||/point/i.test(l.geometryType)));if(!l)throw new Error('no point layer');return svc+'/'+l.id}
 async function agsTable(url,where,outFields,extra={}){const q=url+'/query?'+qs({f:'json',where,outFields,returnGeometry:false,...extra});const j=await getJSON(q);if(j.error)throw new Error('service error: '+(j.error.message||''));return {url:q,features:j.features||[]}}
+const gwOk=a=>yrsAgo(a.LASTWLDATE)!=null&&num(a.WL_DTW)!=null&&!(+a.WL_DTW===0&&!pos(a.WL_ELEV));
 const ageTag=v=>{const y=yrsAgo(v);return y==null?'':y<=5?'recent (≤5 yr)':'historical'};
 const trunc=(r,L,n)=>(r.exceeded?' Results truncated by the service limit; use a smaller radius.':'')+(L.length>n?' First '+n+' of '+L.length+' shown; all are in the CSV.':'');
 const link=v=>{const m=String(v||'').match(/https?:\/\/\S+/);return m?m[0]:''};
@@ -567,11 +584,11 @@ const WELLS={
    render(s,r,ctx){const L=r.list;
     s.kv('GWSI sites within '+ctx.r+' mi',String(L.length),'MAPPED');
     if(L.length)s.table(['Site ID','Local ID (cadastral)','55- Reg. ID','Distance','Dir.','Type','Use','Well depth ft','Depth to water ft','Water-level elev. ft','Land-surface alt. ft','Last WL date','Age'],
-     L.slice(0,100).map(x=>{const a=x.a;return [a.SITE_ID,a.LOCAL_ID,a.REG_ID,dist(x.n.d),dirTo(x.n),a.WELL_TYPE,a.WATER_USE,fmt(a.WELL_DEPTH,0),fmt(a.WL_DTW,1),fmt(a.WL_ELEV,1),fmt(a.WELL_ALT,0),ymd(a.LASTWLDATE),ageTag(a.LASTWLDATE)]}),
-     'Depth to water: MEASURED (ADWR/USGS field). Water-level elevation: REPORTED by ADWR (land-surface altitude at the well minus depth to water). Well depth: REPORTED.'+trunc(r,L,100));
+     L.slice(0,100).map(x=>{const a=x.a,ok=gwOk(a);return [a.SITE_ID,a.LOCAL_ID,a.REG_ID,dist(x.n.d),dirTo(x.n),a.WELL_TYPE,a.WATER_USE,fmt(pos(a.WELL_DEPTH),0),ok?fmt(a.WL_DTW,1):'none',ok?fmt(pos(a.WL_ELEV),1):'',fmt(pos(a.WELL_ALT),0),ok?ymd(a.LASTWLDATE):'',ok?ageTag(a.LASTWLDATE):'']}),
+     'Depth to water: MEASURED (ADWR/USGS field). "none" means GWSI has no dated water level for that well (zeros in the database are treated as blanks). Water-level elevation: REPORTED by ADWR (land-surface altitude at the well minus depth to water). Well depth: REPORTED.'+trunc(r,L,100));
     L.forEach(x=>{const a=x.a;
-     if(num(a.WL_DTW)!=null)ctx.measured.push({src:'ADWR GWSI',id:a.SITE_ID,n:x.n,dtw:+a.WL_DTW,wl:num(a.WL_ELEV),alt:num(a.WELL_ALT),date:a.LASTWLDATE});
-     ctx.wellRows.push(['ADWR GWSI',a.SITE_ID,(x.n.d/MI2M).toFixed(3),a.WELL_TYPE+' / '+(a.WATER_USE||''),a.WELL_DEPTH,a.WL_DTW,a.WL_ELEV,a.WELL_ALT,ymd(a.LASTWLDATE),'','Reg '+(a.REG_ID||'')])});
+     const ok=gwOk(a);if(ok)ctx.measured.push({src:'ADWR GWSI',id:a.SITE_ID,n:x.n,dtw:+a.WL_DTW,wl:pos(a.WL_ELEV),alt:pos(a.WELL_ALT),date:a.LASTWLDATE});
+     ctx.wellRows.push(['ADWR GWSI',a.SITE_ID,(x.n.d/MI2M).toFixed(3),a.WELL_TYPE+' / '+(a.WATER_USE||''),pos(a.WELL_DEPTH)??'',ok?a.WL_DTW:'',ok?(pos(a.WL_ELEV)??''):'',pos(a.WELL_ALT)??'',ok?ymd(a.LASTWLDATE):'','','Reg '+(a.REG_ID||'')])});
     s.source({agency:this.agency,dataset:this.dataset,url:r.url,detail:'Latest water level only; full hydrographs on the ADWR GWSI viewer.'})}},
   {title:'ADWR Wells 55 Registry: registered wells',agency:'Arizona Department of Water Resources',dataset:'Wells 55 Registry (Well_Registry_2024 feature service)',url:'https://services.arcgis.com/C34zQ7veRS0V1t04/ArcGIS/rest/services/Well_Registry_2024/FeatureServer/0',manual:'https://www.azwater.gov/gis-data-and-maps',
    fetch(ctx){return layerRadius(this.url,ctx,{outFields:'REGISTRY_ID,WELLTYPE,WELL_TYPE_GROUP,APPROVED,INSTALLED,WELL_DEPTH,WATER_LEVEL,CASING_DEPTH,CASING_DIAMETER,DRILL_LOG,WELL_CANCELLED,WATER_USE,SITE_USE,BASIN_NAME,SUBBASIN_NAME,CADASTRAL'})},
@@ -704,7 +721,7 @@ async function secWells(ctx){
  const M=ctx.measured.slice().sort((a,b)=>a.n.d-b.n.d);
  if(M.length){const v=M.map(m=>m.dtw);
   s.kv('Measured depth to water, range',fmt(Math.min(...v),1)+' to '+fmt(Math.max(...v),1)+' ft below land surface ('+M.length+' wells, latest reading each)','MEASURED');
-  const m=M[0];s.kv('Nearest well with a measurement',m.src+' '+m.id+', '+dist(m.n.d)+' '+dirTo(m.n)+': '+fmt(m.dtw,1)+' ft on '+ymd(m.date)+' ('+(ageTag(m.date)||'date unknown')+')','MEASURED');
+  const m=M[0];s.kv('Nearest well with a measurement',m.src+' '+m.id+', '+dist(m.n.d)+' '+dirTo(m.n)+': '+fmt(m.dtw,1)+' ft on '+(ymd(m.date)||'unknown date')+' ('+(ageTag(m.date)||'date unknown')+')','MEASURED');
   ctx.kf.dtw=fmt(m.dtw,0)+' ft ('+String(ymd(m.date)||'').slice(0,4)+')';
   if(ctx.elevFt!=null&&m.alt!=null&&Math.abs(ctx.elevFt-m.alt)>20)s.note('Land-surface elevation at that well ('+fmt(m.alt,0)+' ft) differs from the site elevation by more than 20 ft, so depth to water at the site may differ accordingly.');
  }else s.kv('Measured depth to water',null,'MEASURED','No well with a dated depth-to-water measurement was found in the radius. Driller-reported levels above are not monitored measurements.');
@@ -868,15 +885,16 @@ const ENV={
   {agency:'NM Environment Dept., Hazardous Waste Bureau',dataset:'RCRA areas',svc:NMED+'hwb/rcra_areas/MapServer',poly:true}
  ]
 };
+const EMEF={agency:'U.S. EPA (Envirofacts / Facility Registry Service map service)',dataset:'EPA-regulated facilities by program (Superfund, hazardous waste, toxic releases, air, water dischargers, brownfields)',svc:'https://geopub.epa.gov/arcgis/rest/services/EMEF/efpoints/MapServer',manual:'https://echo.epa.gov/facilities/facility-search'};
 const USTF={agency:'U.S. EPA Office of Underground Storage Tanks (UST Finder)',dataset:'National UST facilities and releases (state data compiled 2018–2021)',svc:'https://services.arcgis.com/cJ9YHowT8TU7DUyn/ArcGIS/rest/services/UST_Finder_Feature_Layer_2/FeatureServer',filter:l=>/point/i.test(l.geometryType||'point')&&!/county/i.test(l.name)};
 const PGM={SEMS:'Superfund (SEMS)',CERCLIS:'Superfund (CERCLIS)',RCRAINFO:'Hazardous waste (RCRA)',TRIS:'Toxics Release Inventory',TRI:'Toxics Release Inventory',ACRES:'Brownfields (ACRES)',NPDES:'Water discharge permit (NPDES)',ICIS:'Enforcement / permits (ICIS)','ICIS-AIR':'Air (ICIS-Air)',AIRS:'Air (AIRS)','AIR':'Air',AFS:'Air (AFS)',EIS:'Air emissions inventory',RMP:'Risk Management Plan',SDWIS:'Drinking water system',TSCA:'Toxic Substances Control Act',FFDOCKET:'Federal facility docket',BR:'Biennial hazardous waste report',CEDRI:'Air emissions reporting',EGRID:'Power plant (eGRID)',GHG:'Greenhouse gas reporting',E_GGRT:'Greenhouse gas reporting',OTAQREG:'Fuel registration',FIS:'Pesticides (FIFRA)',SSTS:'Pesticide producer',LUST:'Leaking UST',UST:'Underground storage tank',STATE:'State program',NCDB:'Compliance (NCDB)',PDS:'Permit data system'};
 const band=m=>m<=MI2M/8?'≤1/8 mi':m<=MI2M/4?'1/8–1/4 mi':m<=MI2M/2?'1/4–1/2 mi':m<=MI2M?'1/2–1 mi':'>1 mi';
-const EN={name:['name','facilityname','facility_name','site_name','sitename','business_name','businessname','site___facility_name','site_facility_name','place_name','placename','sitename1','site','facility','fac_name'],
- id:['global_id','facility_id','lust_id','envirostor_id','site_id','siteid','sitenumber','placeid','place_id','registry_id','id_number','permit_no','permit','case_number','case_no','eventid','altsiteid','release_id','fac_id'],
+const EN={name:['primary_name','name','facilityname','facility_name','site_name','sitename','business_name','businessname','site___facility_name','site_facility_name','place_name','placename','sitename1','site','facility','fac_name'],
+ id:['registry_id','global_id','facility_id','lust_id','envirostor_id','site_id','siteid','sitenumber','placeid','place_id','registry_id','id_number','permit_no','permit','case_number','case_no','eventid','altsiteid','release_id','fac_id'],
  type:['site_type','sitetype','case_type','program','program_type','type','category','eventtypecategory','facility_type','site_type_name','media'],
  status:['status','site_status','sitestatus','facility_status','closurestatus','c_type','case_status','cleanup_status','current_status','statusdesc','status_desc'],
- addr:['address','facilityaddress','facility_address','site_address','street_address','locationaddress','location_address','street','situs','addr1','address1'],
- city:['city','facilitycity','site_city'],
+ addr:['location_address','address','facilityaddress','facility_address','site_address','street_address','locationaddress','location_address','street','situs','addr1','address1'],
+ city:['city_name','city','facilitycity','site_city'],
  date:['reported_date','reportdate','report_date','status_date','closuredate','closure_date','lastupdate','last_update','dateclosed','close_date'],
  subst:['substance','contaminantdesc','contaminants','potential_contaminants_of_concern','contaminant','potential_media_affected']};
 async function envSource(o,ctx){
@@ -886,13 +904,16 @@ async function envSource(o,ctx){
  const run=async(layerUrl,lname)=>{const r=await agsQuery(layerUrl,{lat:ctx.lat,lon:ctx.lon,miles:ctx.er,extra:{maxAllowableOffset:0.00005}});urls.push(r.url);r.features.forEach(f=>{const n=near(f.geometry);if(n&&n.d<=ctx.er*MI2M+1)rows.push({a:f.attributes,n,layer:lname})})};
  if(o.url)await run(o.url,o.dataset);
  else for(const sv of (svcs.length?svcs:[o.svc])){
-  try{const L=await agsLayers(sv);const fl=L.filter(l=>!l.subLayerIds&&!/group/i.test(l.type||'')&&!/table/i.test(l.type||'')&&(!o.filter||o.filter(l)));await Promise.all(fl.map(l=>run(sv+'/'+l.id,l.name).catch(e=>errs.push(e))))}catch(e){errs.push(e)}
+  try{const L=await agsLayers(sv);const fl=L.filter(l=>!l.subLayerIds&&!/group/i.test(l.type||'')&&!/table/i.test(l.type||'')&&!/owner|\bcounts\b/i.test(l.name)&&(!o.filter||o.filter(l)));await Promise.all(fl.map(l=>run(sv+'/'+l.id,l.name).catch(e=>errs.push(e))))}catch(e){errs.push(e)}
  }
  if(!urls.length&&errs.length)throw errs[0];
  rows.sort((x,y)=>x.n.d-y.n.d);return {rows,url:urls[0]||o.svc||o.url};
 }
+function groupRows(rows){const g=new Map();rows.forEach(x=>{const a=x.a;const k=[pick(a,EN.name),pick(a,EN.id),x.layer,pick(a,EN.status)].join('|');const e=g.get(k);if(e){e.c++;if(x.n.d<e.n.d)e.n=x.n}else g.set(k,{...x,c:1})});return [...g.values()].sort((p,q)=>p.n.d-q.n.d)}
 function envTable(s,rows,cap){
- s.table(['Name','ID','Type / program','Status','Distance','Dir.','Band','Address','Date','Substance','Layer'],rows.slice(0,60).map(x=>{const a=x.a;return [pick(a,EN.name),pick(a,EN.id),pick(a,EN.type),pick(a,EN.status),x.n.inside?'site is inside':dist(x.n.d),dirTo(x.n),x.n.inside?'on site':band(x.n.d),[pick(a,EN.addr),pick(a,EN.city)].filter(Boolean).join(', '),ymd(pick(a,EN.date)),pick(a,EN.subst),x.layer]}),cap+(rows.length>60?' First 60 of '+rows.length+' shown.':''));
+ const G=groupRows(rows);
+ s.table(['Name','ID','Type / program','Status','Count','Distance','Dir.','Band','Address','Date','Substance','Layer','Record'],G.slice(0,60).map(x=>{const a=x.a,rid=pick(a,['registry_id']);return [pick(a,EN.name),pick(a,EN.id),pick(a,EN.type),pick(a,EN.status),x.c>1?String(x.c):'',x.n.inside?'site is inside':dist(x.n.d),dirTo(x.n),x.n.inside?'on site':band(x.n.d),[pick(a,EN.addr),pick(a,EN.city)].filter(Boolean).join(', '),ymd(pick(a,EN.date)),pick(a,EN.subst),x.layer,link(pick(a,['url','fac_url','facility_url','link','siteurl','site_url','report_url','weblink']))||(rid?'https://echo.epa.gov/detailed-facility-report?fid='+rid:'')]}),cap+' Identical rows (for example, one row per tank) are combined, with the number shown under Count.'+(G.length>60?' First 60 of '+G.length+' shown.':''));
+ return G.length;
 }
 async function frs(ctx){
  const url='https://ofmpub.epa.gov/frs_public2/frs_rest_services.get_facilities?latitude83='+ctx.lat.toFixed(6)+'&longitude83='+ctx.lon.toFixed(6)+'&search_radius='+ctx.er+'&program_output=yes&output=JSON';
@@ -917,21 +938,21 @@ async function secEnv(ctx){
   if(key.length)s.kv('Key programs present',key.map(k=>(PGM[k]||k)+': '+cnt[k]).join('; '),'REPORTED');
   if(r.rows.length)s.table(['Facility','Registry ID','Programs','Distance','Dir.','Band','Address','Report'],r.rows.slice(0,80).map(x=>{const f=x.f,id=pick(f,['RegistryId','REGISTRY_ID']);return [pick(f,['FacilityName','PRIMARY_NAME','FACILITY_NAME']),id,x.pg.map(p=>PGM[p]||p).join('; '),dist(x.n.d),dirTo(x.n),band(x.n.d),[pick(f,['LocationAddress','LOCATION_ADDRESS']),pick(f,['CityName','CITY_NAME'])].filter(Boolean).join(', '),'https://echo.epa.gov/detailed-facility-report?fid='+id]}),'REPORTED. Facility points are EPA\'s best-available coordinates and can be approximate. The ECHO report link shows compliance and enforcement history.'+(r.rows.length>80?' First 80 of '+r.rows.length+' shown.':''));
   s.source({agency:'U.S. Environmental Protection Agency',dataset:'Facility Registry Service (FRS) REST API',url:r.url});
- }catch(e){s.fail('EPA Facility Registry Service',e,{agency:'U.S. EPA',url:'https://www.epa.gov/frs/frs-api',manual:'https://echo.epa.gov/facilities/facility-search'})}
- const list=[...(ENV[ctx.state]||[]),USTF];
+ }catch(e){s.note('EPA\'s registry API did not answer a request from this web page ('+e.message+'). EPA facility listings come from EPA\'s Envirofacts map service below instead. Full search with compliance history: https://echo.epa.gov/facilities/facility-search')}
+ const list=[EMEF,...(ENV[ctx.state]||[]),USTF];
  if(!ENV[ctx.state])s.note(ctx.state?'No state environmental databases are set up for '+ctx.state+' yet; EPA sources only.':'State unknown; EPA sources only.');
  const res=await Promise.allSettled(list.map(o=>envSource(o,ctx)));
  list.forEach((o,i)=>{
   s.h(o.dataset+' ('+o.agency+')');
   const r=res[i];
   if(r.status!=='fulfilled'){s.fail(o.dataset,r.reason,{agency:o.agency,url:o.svc||o.url||o.org,manual:o.manual});return}
-  const R=r.value.rows;total+=R.length;const on=R.filter(x=>x.n.inside||x.n.d<=60);onsite+=on.length;
-  s.kv('Records within '+ctx.er+' mi',String(R.length),'MAPPED');
+  const R=r.value.rows;total+=groupRows(R).length;const on=R.filter(x=>x.n.inside||x.n.d<=60);onsite+=on.length;
+  const nG=groupRows(R).length;s.kv('Listings within '+ctx.er+' mi',nG+(nG!==R.length?' ('+R.length+' individual records)':''),'MAPPED');
   if(on.length)s.warn(on.length+' record(s) in this list fall on or within about 200 ft of the coordinates'+(o.poly?' (including mapped boundaries that contain the site)':'')+'. Review them first.');
   if(R.length)envTable(s,R,'REPORTED by the agency. Locations are as mapped by the agency.'+(o===USTF?' UST Finder is a national snapshot of state records from 2018–2021; check the state tank program for current status.':''));
   s.source({agency:o.agency,dataset:o.dataset,url:r.value.url,detail:o.manual?'Agency site: '+o.manual:''});
  });
- ctx.kf.env=String(total)+(onsite?' ('+onsite+' at site)':'');
+ ctx.kf.env=String(total)+(onsite?' ('+onsite+' at or near site)':'');
  s.note('A missing record does not mean no environmental condition exists. Agency databases are incomplete, and locations are often geocoded from addresses.');
  return s;
 }
@@ -954,11 +975,14 @@ async function secHist(ctx){
  try{
   const tw='https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Places_CouSub_ConCity_SubMCD/MapServer';
   const L=await agsLayers(tw);
-  for(const re of [/^incorporated places$/i,/^census designated places$/i]){const l=L.find(l=>re.test(l.name));if(!l)continue;const r=await agsQuery(tw+'/'+l.id,{lat:ctx.lat,lon:ctx.lon,geom:false});const a=r.features[0]?.attributes;if(a){place=pick(a,['BASENAME'])||pick(a,['NAME']);break}}
+  const cands=[];
+  for(const re of [/^incorporated places$/i,/^census designated places$/i]){const l=L.find(l=>re.test(l.name));if(!l)continue;try{const r=await agsQuery(tw+'/'+l.id,{lat:ctx.lat,lon:ctx.lon,miles:5,extra:{maxAllowableOffset:0.001}});r.features.forEach(f=>{const n=near(f.geometry);if(n)cands.push({nm:pick(f.attributes,['BASENAME'])||pick(f.attributes,['NAME']),n,inc:/incorporated/i.test(l.name)})})}catch(e){}}
+  cands.sort((p,q)=>p.n.d-q.n.d||(q.inc-p.inc));
+  if(cands[0])place=cands[0];
  }catch(e){}
- const q=place||ctx.county;
+ const q=place?place.nm:ctx.county;
  if(!q){s.note('No town or county name was found to search Sanborn maps.');return s}
- s.kv(place?'Census place at the site':'No Census place at the site; searched county',q,'MAPPED');
+ s.kv(place?(place.n.d===0?'Census place at the site':'Nearest Census place'):'No Census place within 5 mi; searched county',q+(place&&place.n.d>0?' ('+dist(place.n.d)+' '+dirTo(place.n)+')':''),'MAPPED');
  const st=(ctx.stateName||'').toLowerCase();
  const base='https://www.loc.gov/collections/sanborn-maps/?q='+encodeURIComponent(q)+'&fo=json&c=100';
  try{
