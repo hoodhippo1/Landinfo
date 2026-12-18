@@ -113,7 +113,7 @@ th{font-size:12px;color:var(--mute);font-weight:700}
 .src li{margin:4px 0}
 </style>
 <section id="out">
- <div class="bar"><button id="copy" type="button">Copy report</button><button id="dl" type="button">Download .txt</button><button id="csv" type="button">Wells .csv</button></div>
+ <div class="bar"><button id="copy" type="button">Copy report</button><button id="dl" type="button">Download .txt</button><button id="csv" type="button">Wells .csv</button><button id="envcsv" type="button">Records .csv</button></div>
  <div id="kf" class="kf"></div>
  <div id="rep"></div>
 </section>
@@ -368,8 +368,16 @@ async function secIdent(ctx){
   res.forEach(r=>{if(r.features[0]){Object.entries(r.features[0].attributes).forEach(([k,v])=>{if(v!=null&&String(v).trim()!==''&&A[k]==null)A[k]=v});url=url||r.url}});
   if(!url)throw new Error('no PLSS polygon at this point (parts of California are Spanish/Mexican land grants without PLSS sections)');
   const twp0=pick(A,['TWNSHPLAB']),twp=twp0&&/^\d+\s*[NS]\s+\d+\s*[EW]$/i.test(String(twp0).trim())?String(twp0).trim().replace(/^(\d+\s*[NS])\s+(\d+\s*[EW])$/i,'T$1 R$2').replace(/\s+(?=[NSEW])/g,''):twp0,mer=pick(A,['PRINMER']),sec=pick(A,['FRSTDIVNO','FRSTDIVLAB']),q=pick(A,['SECDIVLAB','QQSEC']);
-  s.kv('Principal meridian',mer,'MAPPED').kv('Township and range',twp,'MAPPED').kv('Section',sec,'MAPPED').kv('Quarter / aliquot part',aliquot(q),'MAPPED');
-  if(twp||sec)s.kv('Calculated PLSS location',[q?aliquot(q).split(' (')[0]:null,sec?'Section '+parseInt(sec,10):null,twp,mer].filter(Boolean).join(', '),'CALCULATED','Point-in-polygon against BLM CadNSDI. Not a verified legal description; use the deed or a survey for that.');
+  const unsec=sec!=null&&/^0+$/.test(String(sec).trim());
+  s.kv('Principal meridian',mer,'MAPPED').kv('Township and range',twp,'MAPPED');
+  if(unsec){
+   s.kv('Section','Not sectionalized (BLM shows section 00)','MAPPED','This township is not divided into PLSS sections here. In California and New Mexico that usually means a Spanish or Mexican land grant (rancho); it can also mean unsurveyed land. Legal descriptions here use the land grant, tract or recorded subdivision instead of section and quarter.');
+   if(q)s.kv('BLM lot',aliquot(q).replace(' (government lot)',' (as mapped by BLM within the unsectioned area)'),'MAPPED');
+   s.kv('Calculated PLSS location',['Unsectioned area (likely land grant)',q?aliquot(q).split(' (')[0]:null,twp,mer].filter(Boolean).join(', '),'CALCULATED','Point-in-polygon against BLM CadNSDI. Not a verified legal description; use the deed or a survey for that.');
+  }else{
+   s.kv('Section',sec,'MAPPED').kv('Quarter / aliquot part',aliquot(q),'MAPPED');
+   if(twp||sec)s.kv('Calculated PLSS location',[q?aliquot(q).split(' (')[0]:null,sec?'Section '+parseInt(sec,10):null,twp,mer].filter(Boolean).join(', '),'CALCULATED','Point-in-polygon against BLM CadNSDI. Not a verified legal description; use the deed or a survey for that.');
+  }
   const id=pick(A,['PLSSID']);if(id)s.kv('BLM PLSS ID',id,'MAPPED');
   s.source({agency:'Bureau of Land Management',dataset:'National PLSS CadNSDI',url,detail:'Calculated from coordinates.'});
  }catch(e){s.fail('PLSS (BLM CadNSDI)',e,{agency:'Bureau of Land Management',url:blm})}
@@ -540,27 +548,7 @@ async function secGeo(ctx){
  }catch(e){s.fail('Geologic map unit (Macrostrat / USGS / AZGS maps)',e,{agency:'Macrostrat',url:'https://macrostrat.org/api/v2',manual:'https://ngmdb.usgs.gov/mapview/ and https://azgs.arizona.edu'})}
 
  s.h('Faults');
- const qf='https://earthquake.usgs.gov/arcgis/rest/services/haz/Qfaults/MapServer';
- try{
-  const res=await radiusAll(qf,ctx,5,l=>!l.geometryType||/polyline/i.test(l.geometryType),{maxAllowableOffset:0.001},60000);
-  const seen={};
-  res.forEach(r=>r.features.forEach(f=>{
-   const a=f.attributes,n=near(f.geometry);if(!n)return;
-   const name=pick(a,['fault_name','name','faultname','fname'])||'Unnamed fault';
-   const sec=pick(a,['section_name','sectionname'])||'';
-   const k=name+'|'+sec;
-   if(!seen[k]||n.d<seen[k].n.d)seen[k]={a,n,name,sec,layer:r.layer.name};
-  }));
-  const L=Object.values(seen).sort((x,y)=>x.n.d-y.n.d);
-  const bin=m=>m<=0.5*MI2M?'≤0.5 mi':m<=MI2M?'0.5–1 mi':'1–5 mi';
-  s.kv('Quaternary faults within 0.5 mi',String(L.filter(x=>x.n.d<=0.5*MI2M).length),'MAPPED');
-  s.kv('Within 1 mi',String(L.filter(x=>x.n.d<=MI2M).length),'MAPPED');
-  s.kv('Within 5 mi',String(L.length),'MAPPED');
-  if(L.length)s.table(['Fault','Section','Distance','Direction','Band','Age of last movement','Slip rate','Slip sense','Layer'],L.map(x=>[x.name,x.sec,dist(x.n.d),dirTo(x.n),bin(x.n.d),pick(x.a,['age','age_class','agecat']),pick(x.a,['slip_rate','sliprate','sliprate_class']),pick(x.a,['slip_sense','slipsense']),x.layer]),'Distances to the nearest mapped trace. CALCULATED from MAPPED lines.');
-  ctx.kf.faults=L.length+' within 5 mi';
-  s.note('This database covers faults with evidence of movement in the last ~1.6 million years. Older bedrock faults shown on geologic quadrangle maps are not included; check the published geologic map.');
-  s.source({agency:'U.S. Geological Survey',dataset:'Quaternary Fault and Fold Database (Qfaults)',url:res[0]?res[0].url:qf});
- }catch(e){s.fail('Faults (USGS Quaternary Fault and Fold Database)',e,{agency:'U.S. Geological Survey',url:qf,manual:'https://www.usgs.gov/programs/earthquake-hazards/faults'})}
+ s.note('Automatic fault lookup is turned off. To check mapped Quaternary faults, use the USGS fault map: https://www.usgs.gov/programs/earthquake-hazards/faults');
  return s;
 }
 
@@ -573,45 +561,81 @@ async function layerRadius(url,ctx,opts={}){
 async function firstPointLayer(svc){const L=await agsLayers(svc);const l=L.find(l=>!l.subLayerIds&&(!l.geometryType||/point/i.test(l.geometryType)));if(!l)throw new Error('no point layer');return svc+'/'+l.id}
 async function agsTable(url,where,outFields,extra={}){const q=url+'/query?'+qs({f:'json',where,outFields,returnGeometry:false,...extra});const j=await getJSON(q);if(j.error)throw new Error('service error: '+(j.error.message||''));return {url:q,features:j.features||[]}}
 const gwOk=a=>yrsAgo(a.LASTWLDATE)!=null&&num(a.WL_DTW)!=null&&!(+a.WL_DTW===0&&!pos(a.WL_ELEV));
+async function tryUrls(urls,fn){let last;for(const u of urls){try{const r=await fn(u);r.used=u;return r}catch(e){last=e}}throw new Error('all service addresses failed (last error: '+(last&&last.message)+')')}
+const GT_SITES='https://gispublic.waterboards.ca.gov/portalserver/rest/services/Hosted/geotracker_sites_download/FeatureServer/371';
+const GT_DTW='https://gispublic.waterboards.ca.gov/portalserver/rest/services/Hosted/GeoTracker_DTW_HostedTable/FeatureServer/0';
+const GT_PROFILE='https://geotracker.waterboards.ca.gov/profile_report.asp?global_id=';
+function gtSites(ctx){if(!ctx._gtS)ctx._gtS=(async()=>{const R=Math.max(ctx.r,ctx.er);const r=await agsQuery(GT_SITES,{lat:ctx.lat,lon:ctx.lon,miles:R});const rows=r.features.map(f=>({a:f.attributes,n:near(f.geometry)})).filter(x=>x.n&&x.n.d<=R*MI2M+1).sort((p,q)=>p.n.d-q.n.d);return {url:r.url,rows}})();return ctx._gtS}
+function gtDtw(ctx){if(!ctx._gtD)ctx._gtD=(async()=>{const g=await gtSites(ctx);const ids=[...new Set(g.rows.filter(x=>/lust|cleanup|military/i.test(String(x.a.case_type||''))).slice(0,80).map(x=>x.a.global_id).filter(Boolean))];const by={};let url=GT_DTW;
+ for(let i=0;i<ids.length;i+=20){const w='global_id IN ('+ids.slice(i,i+20).map(v=>"'"+String(v).replace(/'/g,"''")+"'").join(',')+')';const t=await agsTable(GT_DTW,w,'global_id,field_point_name,gw_meas_date,dtw,dtw_bgs,status',{orderByFields:'gw_meas_date DESC'});url=t.url;
+  t.features.forEach(f=>{const a=f.attributes;const v=pos(a.dtw_bgs)??(num(a.dtw)!=null&&+a.dtw>=0?+a.dtw:null);if(v==null||!a.gw_meas_date)return;const c=by[a.global_id]=by[a.global_id]||{wells:{},all:[]};c.all.push(v);const k=a.field_point_name||'?';if(!c.wells[k])c.wells[k]={v,t:+new Date(a.gw_meas_date)}})}
+ Object.values(by).forEach(c=>{const W=Object.values(c.wells);c.n=W.length;c.latest=Math.max(...W.map(w=>w.t));const rec=W.filter(w=>c.latest-w.t<=90*864e5).map(w=>w.v);c.rmin=Math.min(...rec);c.rmax=Math.max(...rec);c.shallow=Math.min(...c.all)});
+ return {url,by,ids}})();return ctx._gtD}
+const gtAddr=a=>[[pick(a,['street_num']),pick(a,['street_nam'])].filter(Boolean).join(' '),pick(a,['city'])].filter(Boolean).join(', ');
+function gtSummary(a,d){const p=[];const ct=pick(a,['case_type']),st=pick(a,['status']);p.push((ct||'Case')+(st?', '+st:'')+(pick(a,['status_dat'])?' ('+ymd(pick(a,['status_dat']))+')':'')+'.');
+ const lr=ymd(pick(a,['leak_repor']))||ymd(pick(a,['begin_date']));if(lr)p.push('Reported/opened '+lr+'.');
+ const how=pick(a,['how_disc_1'])||pick(a,['how_discov']);if(how)p.push('Discovered: '+how+'.');
+ const src=[pick(a,['discharge_']),pick(a,['discharge1'])].filter(Boolean).join(' / ');if(src)p.push('Source/cause: '+src+'.');
+ const stop=pick(a,['stop_descr'])||pick(a,['stop_metho']);if(stop)p.push('Stopped by: '+stop+'.');
+ const cc=pick(a,['potential_']);if(cc)p.push('Contaminants of concern: '+cc+'.');
+ const md=pick(a,['potential1']);if(md)p.push('Media affected: '+md+'.');
+ const q=pos(pick(a,['quantity_r']));if(q)p.push('Quantity released: '+fmt(q,0)+' gal.');
+ const nfa=ymd(pick(a,['no_further']));if(nfa)p.push('No further action: '+nfa+'.');
+ const la=pick(a,['lead_agenc']);if(la)p.push('Lead agency: '+la+'.');
+ if(d)p.push('Monitoring-well depth to water: '+fmt(d.rmin,1)+(d.rmax!==d.rmin?'–'+fmt(d.rmax,1):'')+' ft at the latest event ('+ymd(d.latest)+', '+d.n+' well'+(d.n>1?'s':'')+'); shallowest recorded '+fmt(d.shallow,1)+' ft.');
+ let hst=pick(a,['site_histo']);if(hst){hst=String(hst).replace(/\s+/g,' ').trim();p.push('Site history: '+(hst.length>420?hst.slice(0,420)+'…':hst))}
+ return p.join(' ')}
 const ageTag=v=>{const y=yrsAgo(v);return y==null?'':y<=5?'recent (≤5 yr)':'historical'};
 const trunc=(r,L,n)=>(r.exceeded?' Results truncated by the service limit; use a smaller radius.':'')+(L.length>n?' First '+n+' of '+L.length+' shown; all are in the CSV.':'');
 const link=v=>{const m=String(v||'').match(/https?:\/\/\S+/);return m?m[0]:''};
 
 const WELLS={
  AZ:[
-  {title:'ADWR Groundwater Site Inventory (GWSI): field-verified wells with water levels',agency:'Arizona Department of Water Resources',dataset:'Groundwater Site Inventory (GWSI) well sites',url:'https://services3.arcgis.com/iuNbZYJOrAYBrPyC/ArcGIS/rest/services/Well_Sites/FeatureServer/1',manual:'https://www.azwater.gov/gis-data-and-maps',
+  {title:'ADWR Groundwater Site Inventory (GWSI): field-verified wells with water levels',agency:'Arizona Department of Water Resources',dataset:'Groundwater Site Inventory (GWSI) well sites',url:'https://services3.arcgis.com/iuNbZYJOrAYBrPyC/ArcGIS/rest/services/Well_Sites/FeatureServer/1',manual:'https://www.azwater.gov/gis',
    fetch(ctx){return layerRadius(this.url,ctx)},
    render(s,r,ctx){const L=r.list;
     s.kv('GWSI sites within '+ctx.r+' mi',String(L.length),'MAPPED');
-    if(L.length)s.table(['Site ID','Local ID (cadastral)','55- Reg. ID','Distance','Dir.','Type','Use','Well depth ft','Depth to water ft','Water-level elev. ft','Land-surface alt. ft','Last WL date','Age'],
-     L.slice(0,100).map(x=>{const a=x.a,ok=gwOk(a);return [a.SITE_ID,a.LOCAL_ID,a.REG_ID,dist(x.n.d),dirTo(x.n),a.WELL_TYPE,a.WATER_USE,fmt(pos(a.WELL_DEPTH),0),ok?fmt(a.WL_DTW,1):'none',ok?fmt(pos(a.WL_ELEV),1):'',fmt(pos(a.WELL_ALT),0),ok?ymd(a.LASTWLDATE):'',ok?ageTag(a.LASTWLDATE):'']}),
-     'Depth to water: MEASURED (ADWR/USGS field). "none" means GWSI has no dated water level for that well (zeros in the database are treated as blanks). Water-level elevation: REPORTED by ADWR (land-surface altitude at the well minus depth to water). Well depth: REPORTED.'+trunc(r,L,100));
+    if(L.length)s.table(['Site ID','Local ID (cadastral)','55- Reg. ID','Distance','Dir.','Type','Use','Well depth ft','Depth to water ft','Water-level elev. ft','Land-surface alt. ft','Last WL date','Age','Record'],
+     L.slice(0,100).map(x=>{const a=x.a,ok=gwOk(a);return [a.SITE_ID,a.LOCAL_ID,a.REG_ID,dist(x.n.d),dirTo(x.n),a.WELL_TYPE,a.WATER_USE,fmt(pos(a.WELL_DEPTH),0),ok?fmt(a.WL_DTW,1):'none',ok?fmt(pos(a.WL_ELEV),1):'',fmt(pos(a.WELL_ALT),0),ok?ymd(a.LASTWLDATE):'',ok?ageTag(a.LASTWLDATE):'','https://www.azwater.gov/gis']}),
+     'Depth to water: MEASURED (ADWR/USGS field). "none" means GWSI has no dated water level for that well (zeros in the database are treated as blanks). Water-level elevation: REPORTED by ADWR (land-surface altitude at the well minus depth to water). Well depth: REPORTED. Record links open ADWR\'s interactive maps page; open the Groundwater Site Inventory map there and search by Site ID for the hydrograph.'+trunc(r,L,100));
     L.forEach(x=>{const a=x.a;
      const ok=gwOk(a);if(ok)ctx.measured.push({src:'ADWR GWSI',id:a.SITE_ID,n:x.n,dtw:+a.WL_DTW,wl:pos(a.WL_ELEV),alt:pos(a.WELL_ALT),date:a.LASTWLDATE});
      ctx.wellRows.push(['ADWR GWSI',a.SITE_ID,(x.n.d/MI2M).toFixed(3),a.WELL_TYPE+' / '+(a.WATER_USE||''),pos(a.WELL_DEPTH)??'',ok?a.WL_DTW:'',ok?(pos(a.WL_ELEV)??''):'',pos(a.WELL_ALT)??'',ok?ymd(a.LASTWLDATE):'','','Reg '+(a.REG_ID||'')])});
     s.source({agency:this.agency,dataset:this.dataset,url:r.url,detail:'Latest water level only; full hydrographs on the ADWR GWSI viewer.'})}},
-  {title:'ADWR Wells 55 Registry: registered wells',agency:'Arizona Department of Water Resources',dataset:'Wells 55 Registry (Well_Registry_2024 feature service)',url:'https://services.arcgis.com/C34zQ7veRS0V1t04/ArcGIS/rest/services/Well_Registry_2024/FeatureServer/0',manual:'https://www.azwater.gov/gis-data-and-maps',
+  {title:'ADWR Wells 55 Registry: registered wells',agency:'Arizona Department of Water Resources',dataset:'Wells 55 Registry (Well_Registry_2024 feature service)',url:'https://services.arcgis.com/C34zQ7veRS0V1t04/ArcGIS/rest/services/Well_Registry_2024/FeatureServer/0',manual:'https://www.azwater.gov/gis',
    fetch(ctx){return layerRadius(this.url,ctx,{outFields:'REGISTRY_ID,WELLTYPE,WELL_TYPE_GROUP,APPROVED,INSTALLED,WELL_DEPTH,WATER_LEVEL,CASING_DEPTH,CASING_DIAMETER,DRILL_LOG,WELL_CANCELLED,WATER_USE,SITE_USE,BASIN_NAME,SUBBASIN_NAME,CADASTRAL'})},
    render(s,r,ctx){const L=r.list;const id=a=>'55-'+String(a.REGISTRY_ID).replace(/^55-?/,'');
     s.kv('Registered wells within '+ctx.r+' mi',String(L.length),'MAPPED');
     if(L.length){
      const t={};L.forEach(x=>{const k=x.a.WELL_TYPE_GROUP||x.a.WELLTYPE||'Unknown';t[k]=(t[k]||0)+1});s.kv('By type',Object.entries(t).map(([k,v])=>k+': '+v).join('; '),'REPORTED');
-     s.table(['Registry ID','Distance','Dir.','Type','Use','Cancelled','Installed','Total depth ft','Driller water level ft','Casing depth ft','Casing diam. in','Drill log','Cadastral','Basin'],
-      L.slice(0,100).map(x=>{const a=x.a;return [id(a),dist(x.n.d),dirTo(x.n),a.WELLTYPE||a.WELL_TYPE_GROUP,a.WATER_USE||a.SITE_USE,a.WELL_CANCELLED,ymd(a.INSTALLED)||ymd(a.APPROVED),fmt(a.WELL_DEPTH,0),fmt(a.WATER_LEVEL,0),fmt(a.CASING_DEPTH,0),fmt(a.CASING_DIAMETER,1),a.DRILL_LOG,a.CADASTRAL,a.SUBBASIN_NAME||a.BASIN_NAME]}),
+     s.table(['Registry ID','Distance','Dir.','Type','Use','Cancelled','Installed','Total depth ft','Driller water level ft','Casing depth ft','Casing diam. in','Drill log','Cadastral','Basin','Record'],
+      L.slice(0,100).map(x=>{const a=x.a;return [id(a),dist(x.n.d),dirTo(x.n),a.WELLTYPE||a.WELL_TYPE_GROUP,a.WATER_USE||a.SITE_USE,a.WELL_CANCELLED,ymd(a.INSTALLED)||ymd(a.APPROVED),fmt(a.WELL_DEPTH,0),fmt(a.WATER_LEVEL,0),fmt(a.CASING_DEPTH,0),fmt(a.CASING_DIAMETER,1),a.DRILL_LOG,a.CADASTRAL,a.SUBBASIN_NAME||a.BASIN_NAME,'https://azwatermaps.azwater.gov/WellReg']}),
       'REPORTED by owners and drillers. "Driller water level" is a one-time reading at completion. Locations may be approximate (often plotted from the legal description).'+trunc(r,L,100));
      L.forEach(x=>{const a=x.a;ctx.wellRows.push(['ADWR Wells 55',id(a),(x.n.d/MI2M).toFixed(3),a.WELLTYPE+' / '+(a.WATER_USE||''),a.WELL_DEPTH,'','','',ymd(a.INSTALLED),a.WATER_LEVEL,a.CADASTRAL])});
     }
-    s.note('Owner names are left out. Imaged well records can be searched by 55- number through ADWR.');
+    s.note('Owner names are left out. Record links open ADWR\'s Well Registry map, where you can search by the 55- number; imaged well files (driller logs, completion reports) are in ADWR\'s Imaged Records portal: https://infoshare.azwater.gov/docushare/dsweb/HomePage');
     s.source({agency:this.agency,dataset:this.dataset,url:r.url})}}
  ],
- CA:[
+  CA:[
+  {title:'GeoTracker cleanup-site monitoring wells: depth to water',agency:'State Water Resources Control Board',dataset:'GeoTracker depth-to-water measurements (compiled from GEO_WELL downloads)',url:GT_DTW,manual:'https://geotracker.waterboards.ca.gov',
+   async fetch(ctx){const g=await gtSites(ctx);const d=await gtDtw(ctx);return {url:d.url,sUrl:g.url,d,cases:g.rows.filter(x=>x.n.d<=ctx.r*MI2M+1&&d.by[x.a.global_id])}},
+   render(s,r,ctx){const C=r.cases;
+    s.kv('Cleanup cases with monitoring-well water levels within '+ctx.r+' mi',String(C.length),'MEASURED');
+    if(C.length){
+     const all=C.map(x=>r.d.by[x.a.global_id]);
+     s.kv('Depth to water at those cases (latest events)',fmt(Math.min(...all.map(d=>d.rmin)),1)+' to '+fmt(Math.max(...all.map(d=>d.rmax)),1)+' ft below ground','MEASURED','From shallow monitoring wells at cleanup sites. These often reflect the uppermost (sometimes perched) groundwater, not the main aquifer.');
+     s.table(['Case ID','Name','Distance','Dir.','Case type','Status','Wells','Latest event','DTW at latest event ft','Shallowest recorded ft','Record'],C.slice(0,60).map(x=>{const a=x.a,d=r.d.by[a.global_id];return [a.global_id,pick(a,['business_n']),dist(x.n.d),dirTo(x.n),pick(a,['case_type']),pick(a,['status']),String(d.n),ymd(d.latest),fmt(d.rmin,1)+(d.rmax!==d.rmin?'–'+fmt(d.rmax,1):''),fmt(d.shallow,1),GT_PROFILE+a.global_id]}),'MEASURED by consultants and reported to GeoTracker. Values are depth below ground where reported (dtw_bgs), otherwise as reported (dtw). The Water Board compiles this table from GeoTracker GEO_WELL downloads periodically (last noted refresh February 2026), so the newest events may be missing.');
+     C.forEach(x=>{const a=x.a,d=r.d.by[a.global_id];ctx.measured.push({src:'GeoTracker',id:a.global_id,n:x.n,dtw:d.rmin,wl:null,alt:null,date:d.latest});ctx.wellRows.push(['GeoTracker case wells',a.global_id,(x.n.d/MI2M).toFixed(3),pick(a,['case_type']),'',d.rmin,'','',ymd(d.latest),'',d.n+' wells; shallowest '+d.shallow])});
+    }
+    s.source({agency:this.agency,dataset:this.dataset,url:r.url,detail:'Case locations from GeoTracker sites: '+r.sUrl});
+    s.source({agency:this.agency,dataset:'GeoTracker cleanup sites',url:r.sUrl})}},
   {title:'DWR seasonal groundwater depth points: measured water levels',agency:'California Department of Water Resources',dataset:'Groundwater Depth, Seasonal Points (i08)',url:'https://gis.water.ca.gov/arcgis/rest/services/Geoscientific/i08_GroundwaterDepthSeasonal_Points/FeatureServer/0',manual:'https://data.cnra.ca.gov/dataset/periodic-groundwater-level-measurements',
    fetch(ctx){return layerRadius(this.url,ctx,{extra:{orderByFields:'MSMT_DATE DESC'}})},
    render(s,r,ctx){const by={};r.list.forEach(x=>{const k=x.a.SITE_CODE||x.a.EWM_STATION_ID;const t=+new Date(x.a.MSMT_DATE)||0;if(!by[k]||t>by[k].t)by[k]={...x,t}});
     const L=Object.values(by).sort((x,y)=>x.n.d-y.n.d);
     s.kv('Monitoring wells with seasonal measurements within '+ctx.r+' mi',String(L.length),'MAPPED');
-    if(L.length)s.table(['Site code','Well name / SWN','Distance','Dir.','Use','Latest measurement','Season','Depth to water ft','Water-surface elev. ft','Ground-surface elev. ft','Measuring org.','Issue','Age'],
-     L.slice(0,80).map(x=>{const a=x.a;return [a.SITE_CODE,a.WELL_NAME||a.SWN,dist(x.n.d),dirTo(x.n),a.WELL_USE,ymd(a.MSMT_DATE),[a.MSMT_SEASON,a.MSMT_YEAR].filter(Boolean).join(' '),fmt(a.GSE_WSE,1),fmt(a.WSE,1),fmt(a.GSE,1),a.WLM_ORG_NAME,a.MSMT_ISSUE,ageTag(a.MSMT_DATE)]}),
+    if(L.length)s.table(['Site code','Well name / SWN','Distance','Dir.','Use','Latest measurement','Season','Depth to water ft','Water-surface elev. ft','Ground-surface elev. ft','Measuring org.','Issue','Age','Record'],
+     L.slice(0,80).map(x=>{const a=x.a;return [a.SITE_CODE,a.WELL_NAME||a.SWN,dist(x.n.d),dirTo(x.n),a.WELL_USE,ymd(a.MSMT_DATE),[a.MSMT_SEASON,a.MSMT_YEAR].filter(Boolean).join(' '),fmt(a.GSE_WSE,1),fmt(a.WSE,1),fmt(a.GSE,1),a.WLM_ORG_NAME,a.MSMT_ISSUE,ageTag(a.MSMT_DATE),'https://data.cnra.ca.gov/dataset/periodic-groundwater-level-measurements']}),
      'Latest record per well. Depth to water = ground-surface elevation minus water-surface elevation (GSE_WSE). MEASURED. DWR selects these wells to represent the unconfined to uppermost semi-confined aquifer.'+trunc(r,L,80));
     L.forEach(x=>{const a=x.a;if(num(a.GSE_WSE)!=null)ctx.measured.push({src:'DWR seasonal',id:a.SITE_CODE,n:x.n,dtw:+a.GSE_WSE,wl:num(a.WSE),alt:num(a.GSE),date:a.MSMT_DATE});
      ctx.wellRows.push(['CA DWR seasonal depth',a.SITE_CODE,(x.n.d/MI2M).toFixed(3),a.WELL_USE,'',a.GSE_WSE,a.WSE,a.GSE,ymd(a.MSMT_DATE),'',a.WLM_ORG_NAME])});
@@ -620,12 +644,12 @@ const WELLS={
    fetch(ctx){return layerRadius(this.url,ctx)},
    render(s,r,ctx){const L=r.list;
     s.kv('Monitoring stations within '+ctx.r+' mi',String(L.length),'MAPPED');
-    if(L.length)s.table(['Station ID','Site code','Distance','Dir.','Use','Type','Well depth ft','Perforations ft','Ground-surface elev. ft','First measurement','Last measurement','No. of measurements','Program'],
-     L.slice(0,60).map(x=>{const a=x.a;return [a.STN_ID,a.SITE_CODE,dist(x.n.d),dirTo(x.n),a.WELL_USE,a.WELL_TYPE,fmt(a.WELL_DEPTH,0),(a.TOP_PRF!=null||a.BOT_PRF!=null)?(a.TOP_PRF??'?')+'–'+(a.BOT_PRF??'?'):'',fmt(a.LAST_GSE,1),ymd(a.FIRST_MSMT_DATE),ymd(a.LAST_MSMT_DATE),a.MSMT_COUNT,a.MONITORING_PROGRAM]}),
+    if(L.length)s.table(['Station ID','Site code','Distance','Dir.','Use','Type','Well depth ft','Perforations ft','Ground-surface elev. ft','First measurement','Last measurement','No. of measurements','Program','Record'],
+     L.slice(0,60).map(x=>{const a=x.a;return [a.STN_ID,a.SITE_CODE,dist(x.n.d),dirTo(x.n),a.WELL_USE,a.WELL_TYPE,fmt(a.WELL_DEPTH,0),(a.TOP_PRF!=null||a.BOT_PRF!=null)?(a.TOP_PRF??'?')+'–'+(a.BOT_PRF??'?'):'',fmt(a.LAST_GSE,1),ymd(a.FIRST_MSMT_DATE),ymd(a.LAST_MSMT_DATE),a.MSMT_COUNT,a.MONITORING_PROGRAM,'https://data.cnra.ca.gov/dataset/periodic-groundwater-level-measurements']}),
      'Station list (REPORTED). This layer has no water-level values; download the measurements by site code from the DWR periodic groundwater level dataset.'+trunc(r,L,60));
     s.source({agency:this.agency,dataset:this.dataset,url:r.url})}},
   {title:'DWR Well Completion Reports (OSWCR): drilled wells',agency:'California Department of Water Resources',dataset:'Well Completion Reports (i07)',url:'https://gis.water.ca.gov/arcgis/rest/services/Environment/i07_WellCompletionReports/FeatureServer/0',manual:'https://data.cnra.ca.gov/dataset/well-completion-reports',
-   fetch(ctx){return layerRadius(this.url,ctx,{outFields:'WCRNumber,LegacyLogNumber,RecordType,PlannedUseFormerUse,DateWorkEnded,TotalCompletedDepth,TotalDrillDepth,TopOfPerforatedInterval,BottomofPerforatedInterval,CasingDiameter,StaticWaterLevel,GroundSurfaceElevation,MethodofDeterminationLL,LLAccuracy,Township,Range,Section,APN,WCRLinks'})},
+   fetch(ctx){return tryUrls(['https://gis.water.ca.gov/arcgis/rest/services/Environment/i07_WellCompletionReports/FeatureServer/0','https://gis.water.ca.gov/arcgis/rest/services/Environment/i07_WellCompletionReports/MapServer/0','https://utility.arcgis.com/usrsvcs/servers/c074ca40fd684e41babd776eebefd009/rest/services/Environment/i07_WellCompletionReports/MapServer/0'],u=>layerRadius(u,ctx,{outFields:'*'}))},
    render(s,r,ctx){const L=r.list;
     s.warn('Most Well Completion Reports are plotted at the center of their 1-square-mile PLSS section, not at the actual well. Distances are therefore approximate, and wells near the site can fall outside a 0.5 mi radius. A 1 mi or larger radius is recommended.');
     s.kv('Well completion reports within '+ctx.r+' mi',String(L.length),'MAPPED');
@@ -633,7 +657,7 @@ const WELLS={
      const t={};L.forEach(x=>{const k=x.a.PlannedUseFormerUse||'Unknown';t[k]=(t[k]||0)+1});s.kv('By planned use',Object.entries(t).map(([k,v])=>k+': '+v).join('; '),'REPORTED');
      const dp=L.map(x=>num(x.a.TotalCompletedDepth)).filter(v=>v);if(dp.length)s.kv('Reported completed depths',fmt(Math.min(...dp),0)+' to '+fmt(Math.max(...dp),0)+' ft (total depth, not water level)','REPORTED');
      s.table(['WCR no.','Distance','Dir.','Record type','Planned use','Work ended','Completed depth ft','Driller static WL ft','Perforations ft','Ground elev. ft','Location method','PLSS','Report'],
-      L.slice(0,100).map(x=>{const a=x.a;return [a.WCRNumber||a.LegacyLogNumber,dist(x.n.d),dirTo(x.n),a.RecordType,a.PlannedUseFormerUse,ymd(a.DateWorkEnded),fmt(a.TotalCompletedDepth,0),fmt(a.StaticWaterLevel,0),(a.TopOfPerforatedInterval!=null||a.BottomofPerforatedInterval!=null)?(a.TopOfPerforatedInterval??'?')+'–'+(a.BottomofPerforatedInterval??'?'):'',fmt(a.GroundSurfaceElevation,0),a.MethodofDeterminationLL,[a.Township,a.Range,a.Section].filter(Boolean).join(' '),link(a.WCRLinks)]}),
+      L.slice(0,100).map(x=>{const a=x.a;return [a.WCRNumber||a.LegacyLogNumber,dist(x.n.d),dirTo(x.n),a.RecordType,a.PlannedUseFormerUse,ymd(a.DateWorkEnded),fmt(a.TotalCompletedDepth,0),fmt(a.StaticWaterLevel,0),(a.TopOfPerforatedInterval!=null||a.BottomofPerforatedInterval!=null)?(a.TopOfPerforatedInterval??'?')+'–'+(a.BottomofPerforatedInterval??'?'):'',fmt(a.GroundSurfaceElevation,0),a.MethodofDeterminationLL,[a.Township,a.Range,a.Section].filter(Boolean).join(' '),link(a.WCRLinks)||'https://data.cnra.ca.gov/dataset/well-completion-reports']}),
       'REPORTED by drillers; DWR says to verify values against the original report. "Driller static WL" is a one-time reading at completion.'+trunc(r,L,100));
      L.forEach(x=>{const a=x.a;ctx.wellRows.push(['CA DWR WCR',a.WCRNumber||a.LegacyLogNumber,(x.n.d/MI2M).toFixed(3),a.PlannedUseFormerUse,a.TotalCompletedDepth,'','',a.GroundSurfaceElevation,ymd(a.DateWorkEnded),a.StaticWaterLevel,a.MethodofDeterminationLL])});
     }
@@ -649,7 +673,7 @@ const WELLS={
     s.kv('NDWR monitoring sites within '+ctx.r+' mi',String(L.length),'MAPPED');
     if(r.mErr)s.fail('NDWR measurement table',r.mErr,{agency:this.agency});
     if(L.length)s.table(['Site','Well name','Distance','Dir.','Status','Type','Basin','Well depth ft','Elevation ft','Latest measurement','Water level (as reported)','Method','Age','Chart'],
-     L.slice(0,80).map(x=>{const a=x.a,m=r.latest[a.Site_Name]||{};return [a.Site_Name,a.Well_Name,dist(x.n.d),dirTo(x.n),a.Status,a.Site_Type,a.Basin,fmt(a.Well_Depth,0),fmt(a.Elev,1),ymd(m.Measure_date),fmt(m.Water_Level,2),m.Method,ageTag(m.Measure_date),link(a.WaterLevelChartPage)]}),
+     L.slice(0,80).map(x=>{const a=x.a,m=r.latest[a.Site_Name]||{};return [a.Site_Name,a.Well_Name,dist(x.n.d),dirTo(x.n),a.Status,a.Site_Type,a.Basin,fmt(a.Well_Depth,0),fmt(a.Elev,1),ymd(m.Measure_date),fmt(m.Water_Level,2),m.Method,ageTag(m.Measure_date),link(a.WaterLevelChartPage)||'http://water.nv.gov/WaterLevelData.aspx']}),
      'MEASURED by NDWR and reporting agencies. This service does not say whether "Water level" is depth below land surface or an elevation; check the site\'s chart page before using it. It is not used for the gradient calculation.'+trunc(r,L,80));
     L.forEach(x=>{const a=x.a,m=r.latest[a.Site_Name]||{};ctx.wellRows.push(['NDWR monitoring',a.Site_Name,(x.n.d/MI2M).toFixed(3),a.Site_Type,a.Well_Depth,'','',a.Elev,ymd(m.Measure_date),'','Water level as reported: '+(m.Water_Level??'')])});
     s.source({agency:this.agency,dataset:this.dataset,url:r.url,detail:r.mUrl?'Latest measurements from table 1 (Groundwater Monitoring Measures).':''})}},
@@ -661,7 +685,7 @@ const WELLS={
      const br=L.filter(x=>num(x.a.DepthBedrock)>0);
      s.kv('Depth to bedrock in nearby driller logs',br.length?fmt(Math.min(...br.map(x=>+x.a.DepthBedrock)),0)+' to '+fmt(Math.max(...br.map(x=>+x.a.DepthBedrock)),0)+' ft ('+br.length+' of '+L.length+' logs report it; nearest: '+fmt(br[0].a.DepthBedrock,0)+' ft at '+dist(br[0].n.d)+' '+dirTo(br[0].n)+')':'Not reported in any nearby log','REPORTED','Driller-reported at other locations, not at the site.');
      s.table(['Well log','Distance','Dir.','Site type','Work type','Proposed use','Finished','Depth drilled ft','Depth to bedrock ft','Static WL ft','Casing depth ft','Perforations ft','PLSS','Report'],
-      L.slice(0,100).map(x=>{const a=x.a;return [a.WellLog,dist(x.n.d),dirTo(x.n),a.SiteType,a.WorkType,a.ProposedUse,ymd(a.WellFinishDate),fmt(a.DepthDrilled,0),fmt(a.DepthBedrock,0),fmt(a.StaticWaterLevel,0),fmt(a.DepthCased,0),(a.TopPerforation!=null||a.BottomPerforation!=null)?(a.TopPerforation??'?')+'–'+(a.BottomPerforation??'?'):'',[a.Township,a.Range,a.Section,a.LegalQuarters].filter(Boolean).join(' '),link(a.WellLogReport)]}),
+      L.slice(0,100).map(x=>{const a=x.a;return [a.WellLog,dist(x.n.d),dirTo(x.n),a.SiteType,a.WorkType,a.ProposedUse,ymd(a.WellFinishDate),fmt(a.DepthDrilled,0),fmt(a.DepthBedrock,0),fmt(a.StaticWaterLevel,0),fmt(a.DepthCased,0),(a.TopPerforation!=null||a.BottomPerforation!=null)?(a.TopPerforation??'?')+'–'+(a.BottomPerforation??'?'):'',[a.Township,a.Range,a.Section,a.LegalQuarters].filter(Boolean).join(' '),link(a.WellLogReport)||'https://tools.water.nv.gov/WellLogQuery.aspx']}),
       'REPORTED by licensed drillers. "Static WL" is a one-time reading at completion.'+trunc(r,L,100));
      L.forEach(x=>{const a=x.a;ctx.wellRows.push(['NDWR driller report',a.WellLog,(x.n.d/MI2M).toFixed(3),a.ProposedUse,a.DepthDrilled,'','','',ymd(a.WellFinishDate),a.StaticWaterLevel,'Bedrock '+(a.DepthBedrock??'')])});
     }
@@ -678,7 +702,7 @@ const WELLS={
      const lv=L.filter(x=>num(pick(x.a,['static_lev','depth_wate']))>0);
      if(lv.length)s.kv('Driller-reported water levels in nearby wells',fmt(Math.min(...lv.map(x=>+pick(x.a,['static_lev','depth_wate']))),0)+' to '+fmt(Math.max(...lv.map(x=>+pick(x.a,['static_lev','depth_wate']))),0)+' ft below land surface ('+lv.length+' wells)','REPORTED','Readings at well completion, on various dates. Not current measurements.');
      s.table(['POD','Distance','Dir.','Use','POD status','Completed','Total depth ft','DTW at completion ft','Static level ft','Aquifer','PLSS','Location accuracy','Record'],
-      L.slice(0,100).map(x=>{const a=x.a;return [P(a),dist(x.n.d),dirTo(x.n),pick(a,['use_of_wel','use_']),pick(a,['pod_status']),ymd(pick(a,['finish_dat'])),fmt(pick(a,['depth_well']),0),fmt(pick(a,['depth_wate']),0),fmt(pick(a,['static_lev']),0),pick(a,['aquifer']),[pick(a,['tws']),pick(a,['rng']),pick(a,['sec'])].filter(Boolean).join(' '),pick(a,['xy_accurac','lat_lon_ac','utm_accura']),link(pick(a,['nmwrrs_wrs']))]}),
+      L.slice(0,100).map(x=>{const a=x.a;return [P(a),dist(x.n.d),dirTo(x.n),pick(a,['use_of_wel','use_']),pick(a,['pod_status']),ymd(pick(a,['finish_dat'])),fmt(pick(a,['depth_well']),0),fmt(pick(a,['depth_wate']),0),fmt(pick(a,['static_lev']),0),pick(a,['aquifer']),[pick(a,['tws']),pick(a,['rng']),pick(a,['sec'])].filter(Boolean).join(' '),pick(a,['xy_accurac','lat_lon_ac','utm_accura']),link(pick(a,['nmwrrs_wrs']))||'http://nmwrrs.ose.state.nm.us/']}),
       'REPORTED in the OSE WATERS database. PODs include surface-water diversions as well as wells. Water levels are one-time readings at completion.'+trunc(r,L,100));
      L.forEach(x=>{const a=x.a;ctx.wellRows.push(['NM OSE POD',P(a),(x.n.d/MI2M).toFixed(3),pick(a,['use_of_wel','use_']),pick(a,['depth_well']),'','',pick(a,['elevation']),ymd(pick(a,['finish_dat'])),pick(a,['static_lev','depth_wate']),pick(a,['pod_status'])])});
     }
@@ -686,14 +710,31 @@ const WELLS={
     s.source({agency:this.agency,dataset:this.dataset,url:r.url})}}
  ]
 };
-const USGS_WELLS={title:'USGS groundwater sites',agency:'U.S. Geological Survey',dataset:'Water Data API, monitoring locations (groundwater)',url:'https://api.waterdata.usgs.gov',manual:'https://waterdata.usgs.gov',
+async function usgsLevel(id,alt){
+ const base='https://api.waterdata.usgs.gov/ogcapi/v0/collections/field-measurements/items?f=json&skipGeometry=true&limit=10000&monitoring_location_id='+encodeURIComponent(id);
+ const get=async pc=>{const u=base+'&parameter_code='+pc;const j=await getJSON(u,{},40000);const F=(j.features||[]).map(f=>f.properties||{}).filter(p=>num(p.value)!=null&&p.time).sort((x,y)=>new Date(y.time)-new Date(x.time));return {u,F}};
+ let r=await get('72019');
+ if(r.F.length){const p=r.F[0];return {dtw:+p.value,wl:alt!=null?alt-(+p.value):null,date:p.time,n:r.F.length,first:r.F[r.F.length-1].time,url:r.u,status:p.approval_status}}
+ r=await get('62611');
+ if(r.F.length){const p=r.F[0];return {dtw:alt!=null?alt-(+p.value):null,wl:+p.value,date:p.time,n:r.F.length,first:r.F[r.F.length-1].time,url:r.u,status:p.approval_status,elevOnly:true}}
+ return {none:true};
+}
+const USGS_WELLS={title:'USGS groundwater sites with water levels',agency:'U.S. Geological Survey',dataset:'Water Data API: monitoring locations and field measurements (depth to water, parameter 72019)',url:'https://api.waterdata.usgs.gov',manual:'https://waterdata.usgs.gov',
  async fetch(ctx){const r=ctx.r,dLa=r/69,dLo=r/(69.17*Math.cos(ctx.lat*Math.PI/180));const base='https://api.waterdata.usgs.gov/ogcapi/v0/collections/monitoring-locations/items';const url=base+'?f=json&limit=1000&site_type_code=GW&bbox='+[ctx.lon-dLo,ctx.lat-dLa,ctx.lon+dLo,ctx.lat+dLa].map(v=>v.toFixed(5)).join(',');const j=await getJSON(url);
-  const list=(j.features||[]).map(f=>({p:f.properties||{},id:f.id,n:near(f.geometry)})).filter(x=>x.n&&x.n.d<=r*MI2M+1).sort((x,y)=>x.n.d-y.n.d);return {url,base,list}},
+  const list=(j.features||[]).map(f=>({p:f.properties||{},id:f.id,n:near(f.geometry)})).filter(x=>x.n&&x.n.d<=r*MI2M+1).sort((x,y)=>x.n.d-y.n.d);
+  const top=list.slice(0,12);const lev=await pool(top,3,x=>usgsLevel(x.id,num(pick(x.p,['altitude','alt_va']))));top.forEach((x,i)=>x.lev=lev[i]);
+  return {url,base,list,checked:top.length}},
  render(s,r,ctx){const L=r.list;
-  s.kv('USGS groundwater sites within '+ctx.r+' mi',String(L.length),'MAPPED');
-  if(L.length)s.table(['Site','Name','Distance','Dir.','Well depth ft','Land-surface alt. ft','Aquifer','Record'],L.slice(0,60).map(x=>[pick(x.p,['monitoring_location_number','site_no'])||x.id,pick(x.p,['monitoring_location_name','station_nm']),dist(x.n.d),dirTo(x.n),fmt(pick(x.p,['well_constructed_depth','well_depth_va','hole_constructed_depth']),0),fmt(pick(x.p,['altitude','alt_va']),1),pick(x.p,['national_aquifer_code','aquifer_code','aquifer_type_code']),r.base+'/'+encodeURIComponent(x.id)+'?f=html']),'REPORTED site data. Many USGS wells also appear in the state databases.');
-  L.forEach(x=>ctx.wellRows.push(['USGS',pick(x.p,['monitoring_location_number'])||x.id,(x.n.d/MI2M).toFixed(3),'',pick(x.p,['well_constructed_depth']),'','',pick(x.p,['altitude']),'','','']));
-  s.source({agency:this.agency,dataset:this.dataset,url:r.url})}};
+  s.kv('USGS groundwater sites within '+ctx.r+' mi',String(L.length)+(L.length>r.checked?' (water levels checked for the '+r.checked+' nearest)':''),'MAPPED');
+  const withLev=L.filter(x=>x.lev&&x.lev.dtw!=null);
+  s.kv('Sites with measured depth to water',String(withLev.length),'MEASURED');
+  const nf=L.filter(x=>x.lev===null).length;if(nf)s.note('Water-level lookup failed for '+nf+' site(s); open the Record link to check them.');
+  if(L.length)s.table(['Site','Name','Distance','Dir.','Well depth ft','Land-surface alt. ft','Latest depth to water ft','Date','Readings','Age','Aquifer','Record'],L.slice(0,60).map(x=>{const v=x.lev;return [pick(x.p,['monitoring_location_number','site_no'])||x.id,pick(x.p,['monitoring_location_name','station_nm']),dist(x.n.d),dirTo(x.n),fmt(pick(x.p,['well_constructed_depth','well_depth_va','hole_constructed_depth']),0),fmt(pick(x.p,['altitude','alt_va']),1),v&&v.dtw!=null?fmt(v.dtw,1)+(v.elevOnly?' (calc.)':''):(x.lev===undefined?'not checked':x.lev===null?'lookup failed':'none on record'),v&&v.date?ymd(v.date):'',v&&v.n?String(v.n):'',v&&v.date?ageTag(v.date):'',pick(x.p,['national_aquifer_code','aquifer_code','aquifer_type_code']),'https://waterdata.usgs.gov/monitoring-location/'+x.id+'/']}),'Depth to water: MEASURED by USGS (latest field measurement, parameter 72019). "(calc.)" means USGS reported a water-level elevation and depth was calculated from the land-surface altitude. Record links open each site\'s USGS page with the full history.');
+  L.forEach(x=>{const v=x.lev,alt=num(pick(x.p,['altitude','alt_va']));
+   if(v&&v.dtw!=null)ctx.measured.push({src:'USGS',id:pick(x.p,['monitoring_location_number'])||x.id,n:x.n,dtw:v.dtw,wl:v.wl,alt,date:v.date});
+   ctx.wellRows.push(['USGS',pick(x.p,['monitoring_location_number'])||x.id,(x.n.d/MI2M).toFixed(3),'',pick(x.p,['well_constructed_depth']),v&&v.dtw!=null?v.dtw:'',v&&v.wl!=null?v.wl:'',alt??'',v?ymd(v.date):'','',''])});
+  s.source({agency:this.agency,dataset:'Water Data API, monitoring locations (groundwater)',url:r.url});
+  const lv=L.find(x=>x.lev&&x.lev.url);if(lv)s.source({agency:this.agency,dataset:'Water Data API, field measurements (one request per site; example shown)',url:lv.lev.url})}};
 
 const AQ='https://arcgis.water.nv.gov/arcgis/rest/services/BaseLayers/USGS_Aquifers_Principal/MapServer/0';
 const WQP={title:'Water Quality Portal: wells and springs with water-quality samples',agency:'USGS / U.S. EPA / National Water Quality Monitoring Council',dataset:'Water Quality Portal stations',url:'https://www.waterqualitydata.us',manual:'https://www.waterqualitydata.us',
@@ -701,7 +742,7 @@ const WQP={title:'Water Quality Portal: wells and springs with water-quality sam
   const list=(j.features||[]).map(f=>({p:f.properties||{},n:near(f.geometry)})).filter(x=>x.n).sort((a,b)=>a.n.d-b.n.d);return {url,list}},
  render(s,r,ctx){const L=r.list;
   s.kv('Sampled wells and springs within '+ctx.r+' mi',String(L.length),'MAPPED');
-  if(L.length)s.table(['Site ID','Name','Type','Distance','Dir.','Organization','No. of results','Record'],L.slice(0,60).map(x=>[pick(x.p,['MonitoringLocationIdentifier']),pick(x.p,['MonitoringLocationName']),pick(x.p,['MonitoringLocationTypeName']),dist(x.n.d),dirTo(x.n),pick(x.p,['OrganizationFormalName','ProviderName']),pick(x.p,['resultCount','activityCount']),link(pick(x.p,['siteUrl']))]),'Sites with groundwater-quality data (MEASURED samples). Download results from the record link. This profile does not include USGS data added after March 11, 2024; check USGS for newer samples.'+(L.length>60?' First 60 of '+L.length+' shown.':''));
+  if(L.length)s.table(['Site ID','Name','Type','Distance','Dir.','Organization','No. of results','Record'],L.slice(0,60).map(x=>[pick(x.p,['MonitoringLocationIdentifier']),pick(x.p,['MonitoringLocationName']),pick(x.p,['MonitoringLocationTypeName']),dist(x.n.d),dirTo(x.n),pick(x.p,['OrganizationFormalName','ProviderName']),pick(x.p,['resultCount','activityCount']),link(pick(x.p,['siteUrl']))||'https://www.waterqualitydata.us']),'Sites with groundwater-quality data (MEASURED samples). Download results from the record link. This profile does not include USGS data added after March 11, 2024; check USGS for newer samples.'+(L.length>60?' First 60 of '+L.length+' shown.':''));
   s.source({agency:this.agency,dataset:this.dataset,url:r.url})}};
 async function secWells(ctx){
  const s=new Sec('Groundwater conditions and water wells');
@@ -721,6 +762,9 @@ async function secWells(ctx){
  const M=ctx.measured.slice().sort((a,b)=>a.n.d-b.n.d);
  if(M.length){const v=M.map(m=>m.dtw);
   s.kv('Measured depth to water, range',fmt(Math.min(...v),1)+' to '+fmt(Math.max(...v),1)+' ft below land surface ('+M.length+' wells, latest reading each)','MEASURED');
+  const bySrc={};M.forEach(m=>{(bySrc[m.src]=bySrc[m.src]||[]).push(m.dtw)});
+  if(Object.keys(bySrc).length>1)s.kv('By source',Object.entries(bySrc).map(([k,v])=>k+': '+fmt(Math.min(...v),1)+'–'+fmt(Math.max(...v),1)+' ft ('+v.length+')').join('; '),'MEASURED');
+  if(bySrc.GeoTracker)s.note('GeoTracker values come from shallow monitoring wells at cleanup sites and usually reflect the uppermost groundwater. USGS and state values often come from deeper supply or regional monitoring wells, so the two can differ widely.');
   const m=M[0];s.kv('Nearest well with a measurement',m.src+' '+m.id+', '+dist(m.n.d)+' '+dirTo(m.n)+': '+fmt(m.dtw,1)+' ft on '+(ymd(m.date)||'unknown date')+' ('+(ageTag(m.date)||'date unknown')+')','MEASURED');
   ctx.kf.dtw=fmt(m.dtw,0)+' ft ('+String(ymd(m.date)||'').slice(0,4)+')';
   if(ctx.elevFt!=null&&m.alt!=null&&Math.abs(ctx.elevFt-m.alt)>20)s.note('Land-surface elevation at that well ('+fmt(m.alt,0)+' ft) differs from the site elevation by more than 20 ft, so depth to water at the site may differ accordingly.');
@@ -740,21 +784,25 @@ async function secWells(ctx){
     s.warn('Screening-level only. The wells may tap different aquifers or depths, were measured on different dates and may be affected by pumping. Confirm against state basin studies and published water-level contour maps before relying on it.')}
   }
  }
- if(!ok){s.p('Groundwater flow direction cannot be reliably determined from the available information.','INTERPRETED');s.note('This needs at least 3 spread-out wells with measured water-level elevations from within 3 years of each other, inside the radius (from ADWR GWSI in Arizona or DWR seasonal points in California). Try a larger radius, or check state basin studies and contour maps.')}
+ if(!ok){s.p('Groundwater flow direction cannot be reliably determined from the available information.','INTERPRETED');s.note('This needs at least 3 spread-out wells with measured water-level elevations from within 3 years of each other, inside the radius (from USGS wells, ADWR GWSI in Arizona, or DWR seasonal points in California). GeoTracker cleanup-site wells are not used for this because they lack water-level elevations. Try a larger radius, or check state basin studies and contour maps.')}
  if(STATE_LINKS[ctx.state])s.note('State record sources for manual follow-up: '+STATE_LINKS[ctx.state]);
  return s;
 }
 
 /* ---------- 6. oil & gas ---------- */
-const NETL={agency:'U.S. Dept. of Energy, National Energy Technology Laboratory',dataset:'Integrated Public Wells (compiled from state and federal sources)',svc:'https://arcgis.netl.doe.gov/server/rest/services/Hosted/Integrated_Public_Wells_AugEY25/FeatureServer'};
+const NETL={agency:'U.S. Dept. of Energy, National Energy Technology Laboratory',dataset:'Integrated Public Wells (compiled from state and federal sources)',svc:'https://arcgis.netl.doe.gov/server/rest/services/Hosted/Integrated_Public_Wells_AugEY25/FeatureServer',manual:'https://arcgis.netl.doe.gov/server/rest/services/Hosted/Integrated_Public_Wells_AugEY25/FeatureServer'};
 const OG={
  AZ:[{agency:'Arizona Oil and Gas Conservation Commission wells (map service published by ADEQ)',dataset:'AZOGCC wells',svc:'https://mercator.env.nm.gov/server/rest/services/azdeq/azogcc/MapServer',manual:'https://azogcc.az.gov'}],
- CA:[{agency:'California Geologic Energy Management Division (CalGEM)',dataset:'WellSTAR oil, gas and geothermal wells',svc:'https://gis.conservation.ca.gov/server/rest/services/WellSTAR/Wells/MapServer',manual:'https://www.conservation.ca.gov/calgem/for_operators/Pages/WellSTAR.aspx'}],
+ CA:[{agency:'California Geologic Energy Management Division (CalGEM)',dataset:'WellSTAR oil, gas and geothermal wells',svc:'https://gis.conservation.ca.gov/server/rest/services/WellSTAR/Wells/MapServer',manual:'https://maps.conservation.ca.gov/calgem/findwells/'}],
  NV:[{agency:'Nevada Bureau of Mines and Geology',dataset:'Oil and gas wells through 2013',svc:'https://gisweb.unr.edu/nbmg/rest/services/MineralsAndEnergy/OilAndGas/MapServer',filter:l=>/wells through 2013/i.test(l.name),note:'This compilation ends in 2013. Check the Nevada Division of Minerals for newer wells.',manual:'https://nbmg.unr.edu'}],
  NM:[{agency:'NM Oil Conservation Division (map service published by NMED)',dataset:'OCD wells (oil, gas, CO₂, injection, water)',svc:'https://mercator.env.nm.gov/server/rest/services/emnrd/ocd_wells/MapServer',manual:'https://www.emnrd.nm.gov/OCD'}]
 };
 const OGS=['status','well_status','wellstatus','WELL_STAT','stat','STATUS_DES','current_status'];
 const ogClass=st=>{const t=String(st||'').toLowerCase();if(!t)return 'Unknown';if(/plug/.test(t))return 'Plugged';if(/aband|p&a|\bpa\b|dry/.test(t))return 'Abandoned / dry';if(/produc|active|^a$/.test(t)&&!/non-?active|inactive/.test(t))return 'Producing / active';if(/shut|inact|non-?active|idle|tempor|\bta\b/.test(t))return 'Inactive / shut-in';if(/permit|cancel|new/.test(t))return 'Permitted / not drilled';return 'Other: '+st};
+function ogRec(a,o,ctx){const u=link(pick(a,['url','link','well_url','wellurl','hyperlink']));if(u)return u;
+ const api=String(pick(a,['api','api_no','api_number','api_num','api10','api14'])||'');
+ if(ctx.state==='NM'&&o!==NETL){const d=api.replace(/\D/g,'');if(d.length>=10)return 'https://wwwapps.emnrd.nm.gov/OCD/OCDPermitting/Data/WellDetails.aspx?api='+d.slice(0,2)+'-'+d.slice(2,5)+'-'+d.slice(5,10)}
+ return o.manual||''}
 async function secOG(ctx){
  const s=new Sec('Oil and gas wells');
  const r=ctx.r;let total=0;
@@ -770,7 +818,7 @@ async function secOG(ctx){
    if(L.length){
     const cnt={};L.forEach(x=>{const c=ogClass(pick(x.a,OGS));cnt[c]=(cnt[c]||0)+1});
     s.kv('By status',Object.entries(cnt).map(([k,v])=>k+': '+v).join('; '),'REPORTED');
-    s.table(['Name','API / permit','Distance','Dir.','Operator','Status','Class','Type','Total depth ft','Spud date','Plugged','Layer','Record'],L.slice(0,60).map(x=>{const a=x.a,st=pick(a,OGS);return [[pick(a,['well_name','wellname','LeaseName','lease_name','name','well','LEASE']),pick(a,['WellNumber'])].filter(Boolean).join(' '),pick(a,['api','api_no','api_number','api_num','api10','api14','permit','permit_no']),dist(x.n.d),dirTo(x.n),pick(a,['operator','operatorname','operator_name','ogrid_name','oper','current_operator']),st,ogClass(st),pick(a,['welltypelabel','well_type','welltype','type','wl_type','type_desc']),fmt(pick(a,['tot_depth','total_depth','td','totaldepth','meas_depth','depth','td_ft']),0),ymd(pick(a,['spud_date','spuddate','spud','date_spud','compl_date','completion_date','comp_date'])),ymd(pick(a,['plug_date','plugdate','date_plugged'])),x.layer,link(pick(a,['url']))]}),'REPORTED. Status wording is the agency\'s; "Class" is this tool\'s grouping of that wording.'+(L.length>60?' First 60 of '+L.length+' shown.':''));
+    s.table(['Name','API / permit','Distance','Dir.','Operator','Status','Class','Type','Total depth ft','Spud date','Plugged','Layer','Record'],L.slice(0,60).map(x=>{const a=x.a,st=pick(a,OGS);return [[pick(a,['well_name','wellname','LeaseName','lease_name','name','well','LEASE']),pick(a,['WellNumber'])].filter(Boolean).join(' '),pick(a,['api','api_no','api_number','api_num','api10','api14','permit','permit_no']),dist(x.n.d),dirTo(x.n),pick(a,['operator','operatorname','operator_name','ogrid_name','oper','current_operator']),st,ogClass(st),pick(a,['welltypelabel','well_type','welltype','type','wl_type','type_desc']),fmt(pick(a,['tot_depth','total_depth','td','totaldepth','meas_depth','depth','td_ft']),0),ymd(pick(a,['spud_date','spuddate','spud','date_spud','compl_date','completion_date','comp_date'])),ymd(pick(a,['plug_date','plugdate','date_plugged'])),x.layer,ogRec(a,o,ctx)]}),'REPORTED. Status wording is the agency\'s; "Class" is this tool\'s grouping of that wording. Record links open the well\'s own page where the agency has one, otherwise the agency\'s well search (search by API number).'+(L.length>60?' First 60 of '+L.length+' shown.':''));
    }
    if(o.note)s.note(o.note);
    s.source({agency:o.agency,dataset:o.dataset,url:res[0]?res[0].url:o.svc});
@@ -805,7 +853,7 @@ async function secHydro(ctx,pElev,pWells){
   if(near1){const L=near1.features.map(f=>({a:f.attributes,n:near(f.geometry)})).filter(x=>x.n).sort((x,y)=>x.n.d-y.n.d);
    s.kv('Nearest Special Flood Hazard Area',L.length?dist(L[0].n.d)+' '+dirTo(L[0].n)+' (Zone '+pick(L[0].a,['FLD_ZONE'])+')':'None within 0.5 mi','CALCULATED');}
   try{const pl=await lay(fema,[/^firm panels$/i,/firm panel/i]);const p=await agsQuery(pl,{...ctx,geom:false});const pa=p.features[0]?.attributes;if(pa)s.kv('FIRM panel',pick(pa,['FIRM_PAN'])+(pick(pa,['EFF_DATE'])?', effective '+ymd(pick(pa,['EFF_DATE'])):''),'MAPPED')}catch(e){}
-  s.source({agency:'Federal Emergency Management Agency',dataset:'National Flood Hazard Layer (NFHL)',url:z.url,detail:'Official maps: https://msc.fema.gov/portal/home'});
+  s.source({agency:'Federal Emergency Management Agency',dataset:'National Flood Hazard Layer (NFHL)',url:z.url,detail:'Official FIRM for this location: https://msc.fema.gov/portal/search?AddressQuery='+ctx.lat.toFixed(6)+'%2C'+ctx.lon.toFixed(6)});
  }catch(e){s.fail('FEMA flood zone (NFHL)',e,{agency:'FEMA',url:fema,manual:'https://msc.fema.gov/portal/home'})}
  // watershed
  s.h('Watershed');
@@ -815,7 +863,7 @@ async function secHydro(ctx,pElev,pWells){
   const x=a.features[0]?.attributes,y=b.features[0]?.attributes;
   s.kv('Subwatershed (HUC-12)',x?pick(x,['name'])+' ('+pick(x,['huc12'])+')':null,'MAPPED');
   s.kv('Subbasin (HUC-8)',y?pick(y,['name'])+' ('+pick(y,['huc8'])+')':null,'MAPPED');
-  s.source({agency:'U.S. Geological Survey',dataset:'Watershed Boundary Dataset (WBD)',url:a.url});
+  s.source({agency:'U.S. Geological Survey',dataset:'Watershed Boundary Dataset (WBD)',url:a.url,detail:'Map viewer: https://apps.nationalmap.gov/viewer/'});
  }catch(e){s.fail('Watershed (USGS WBD)',e,{agency:'USGS',url:wbd})}
  // NHD
  s.h('Streams, washes and canals');
@@ -826,7 +874,7 @@ async function secHydro(ctx,pElev,pWells){
   const L=Object.values(g).sort((x,y)=>x.n.d-y.n.d);
   s.kv('Mapped flowlines within '+rn+' mi',String(L.length)+' distinct named/type groups','MAPPED');
   if(L.length)s.table(['Name','Type','Nearest distance','Direction'],L.slice(0,25).map(x=>[x.name,x.type,dist(x.n.d),dirTo(x.n)]),'USGS NHD high-resolution flowlines. Ephemeral washes in Arizona are often under-mapped in NHD; check local flood control district data. MAPPED.');
-  s.source({agency:'U.S. Geological Survey',dataset:'National Hydrography Dataset (NHD), high resolution',url:q.url});
+  s.source({agency:'U.S. Geological Survey',dataset:'National Hydrography Dataset (NHD), high resolution',url:q.url,detail:'Map viewer: https://apps.nationalmap.gov/viewer/'});
   try{const wl=await lay(nhd,[/waterbody.*large/i,/^waterbody/i]);const w=await agsQuery(wl,{...ctx,miles:rn,extra:{maxAllowableOffset:0.00005}});const W=w.features.map(f=>({a:f.attributes,n:near(f.geometry)})).filter(x=>x.n).sort((x,y)=>x.n.d-y.n.d);
    s.kv('Lakes, ponds and reservoirs within '+rn+' mi',String(W.length),'MAPPED');
    if(W.length)s.table(['Name','Type','Distance','Direction','Area km²'],W.slice(0,15).map(x=>[pick(x.a,['gnis_name'])||'(unnamed)',WB[num(pick(x.a,['ftype']))]||pick(x.a,['ftype']),dist(x.n.d),dirTo(x.n),fmt(pick(x.a,['areasqkm']),3)]),'MAPPED.')}catch(e){}
@@ -840,7 +888,7 @@ async function secHydro(ctx,pElev,pWells){
   s.kv('NWI features within '+Math.min(r,1)+' mi',String(L.length),'MAPPED');
   if(L.length){s.kv('Mapped wetland at the site',L[0].n.d===0?'Yes: '+pick(L[0].a,['WETLAND_TYPE'])+' ('+pick(L[0].a,['ATTRIBUTE'])+')':'No','MAPPED');
    s.table(['Type','NWI code','Distance','Direction','Acres'],L.slice(0,15).map(x=>[pick(x.a,['WETLAND_TYPE']),pick(x.a,['ATTRIBUTE']),dist(x.n.d),dirTo(x.n),fmt(pick(x.a,['ACRES']),2)]),'National Wetlands Inventory. Mapped from imagery; not a jurisdictional delineation. MAPPED.')}
-  s.source({agency:'U.S. Fish and Wildlife Service',dataset:'National Wetlands Inventory (NWI)',url:q.url});
+  s.source({agency:'U.S. Fish and Wildlife Service',dataset:'National Wetlands Inventory (NWI)',url:q.url,detail:'Wetlands Mapper: https://www.fws.gov/program/national-wetlands-inventory/wetlands-mapper'});
  }catch(e){s.fail('Wetlands (USFWS NWI)',e,{agency:'USFWS',url:nwi,manual:'https://www.fws.gov/program/national-wetlands-inventory/wetlands-mapper'})}
  // flow
  await Promise.allSettled([pElev,pWells]);
@@ -859,38 +907,40 @@ async function secHydro(ctx,pElev,pWells){
 const NMED='https://mercator.env.nm.gov/server/rest/services/';
 const ENV={
  AZ:[
-  {agency:'Arizona Dept. of Environmental Quality',dataset:'Superfund, WQARF, DoD and EPA NPL plume boundaries',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/SUPERFUND_AGOL/FeatureServer',poly:true},
-  {agency:'Arizona Dept. of Environmental Quality',dataset:'Underground storage tank facilities',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/UST/FeatureServer'},
-  {agency:'Arizona Dept. of Environmental Quality',dataset:'Leaking underground storage tanks (LUST)',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/UST_AGOL/FeatureServer'},
-  {agency:'Arizona Dept. of Environmental Quality',dataset:'Voluntary Remediation Program sites',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/VOLUNTARY_REMEDIATION_AGOL/FeatureServer'},
-  {agency:'Arizona Dept. of Environmental Quality',dataset:'Aquifer Protection Permit facilities',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/APIP/FeatureServer'}
+  {agency:'Arizona Dept. of Environmental Quality',dataset:'Superfund, WQARF, DoD and EPA NPL plume boundaries',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/SUPERFUND_AGOL/FeatureServer',poly:true,manual:'https://azdeq.gov/emaps'},
+  {agency:'Arizona Dept. of Environmental Quality',dataset:'Underground storage tank facilities',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/UST/FeatureServer',manual:'https://azdeq.gov/emaps'},
+  {agency:'Arizona Dept. of Environmental Quality',dataset:'Leaking underground storage tanks (LUST)',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/UST_AGOL/FeatureServer',manual:'https://azdeq.gov/emaps'},
+  {agency:'Arizona Dept. of Environmental Quality',dataset:'Voluntary Remediation Program sites',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/VOLUNTARY_REMEDIATION_AGOL/FeatureServer',manual:'https://azdeq.gov/emaps'},
+  {agency:'Arizona Dept. of Environmental Quality',dataset:'Aquifer Protection Permit facilities',svc:'https://services.arcgis.com/SzoH1oFM2apCSkx3/ArcGIS/rest/services/APIP/FeatureServer',manual:'https://azdeq.gov/emaps'}
  ],
  CA:[
-  {agency:'State Water Resources Control Board',dataset:'GeoTracker sites (LUST, cleanup program, military, land disposal, permitted USTs and more)',url:'https://gispublic.waterboards.ca.gov/portalserver/rest/services/Hosted/geotracker_sites_download/FeatureServer/371',manual:'https://geotracker.waterboards.ca.gov'},
-  {agency:'Dept. of Toxic Substances Control',dataset:'EnviroStor (cleanup, hazardous waste and enforcement sites)',org:'https://services3.arcgis.com/Oy2JTCD10wkoelxS/ArcGIS/rest/services',match:/^DTSC_.*(cleanup|hazardous|investigation|compliance|envirostor)/i,manual:'https://www.envirostor.dtsc.ca.gov/public/'}
+  {agency:'State Water Resources Control Board',dataset:'GeoTracker sites (LUST, cleanup program, military, land disposal, permitted USTs and more)',manual:'https://geotracker.waterboards.ca.gov',gt:true,
+   async rows(ctx){const g=await gtSites(ctx);let d=null;try{d=await gtDtw(ctx)}catch(e){}return {rows:g.rows.filter(x=>x.n.d<=ctx.er*MI2M+1).map(x=>({...x,layer:'GeoTracker sites'})),url:g.url,dtw:d}},
+   nm:a=>pick(a,['business_n']),idf:a=>a.global_id,addr:gtAddr,rec:a=>a.global_id?GT_PROFILE+a.global_id:'',date:a=>pick(a,['status_dat']),subst:a=>pick(a,['potential_']),kind:a=>pick(a,['case_type'])},
+  {agency:'Dept. of Toxic Substances Control',dataset:'EnviroStor (cleanup sites, hazardous waste permitted and enforcement facilities; updated daily)',org:'https://services3.arcgis.com/Oy2JTCD10wkoelxS/ArcGIS/rest/services',match:/^DTSC_EnviroStor$/i,match2:/^DTSC_.*(cleanup|hazardous|investigation|compliance|envirostor)/i,poly:true,manual:'https://www.envirostor.dtsc.ca.gov/public/'}
  ],
  NV:[
-  {agency:'NV Division of Environmental Protection, Bureau of Corrective Actions',dataset:'Corrective action sites (LUST, non-LUST, voluntary cleanup, federal IRP, brownfields)',svc:'https://ndep-emap.ndep.nv.gov/arcgis/rest/services/eMap_Services/BCA_Sites/FeatureServer'},
-  {agency:'NV Division of Environmental Protection, Bureau of Corrective Actions',dataset:'Closed corrective action sites',svc:'https://ndep-emap.ndep.nv.gov/arcgis/rest/services/eMap_Services/BCA_Sites_Closed/FeatureServer'},
-  {agency:'NV Division of Environmental Protection, Bureau of Corrective Actions',dataset:'Brownfields',svc:'https://ndep-emap.ndep.nv.gov/arcgis/rest/services/eMap_Services/Brownfields/FeatureServer'}
+  {agency:'NV Division of Environmental Protection, Bureau of Corrective Actions',dataset:'Corrective action sites (LUST, non-LUST, voluntary cleanup, federal IRP, brownfields)',svc:'https://ndep-emap.ndep.nv.gov/arcgis/rest/services/eMap_Services/BCA_Sites/FeatureServer',manual:'https://ndep.nv.gov'},
+  {agency:'NV Division of Environmental Protection, Bureau of Corrective Actions',dataset:'Closed corrective action sites',svc:'https://ndep-emap.ndep.nv.gov/arcgis/rest/services/eMap_Services/BCA_Sites_Closed/FeatureServer',manual:'https://ndep.nv.gov'},
+  {agency:'NV Division of Environmental Protection, Bureau of Corrective Actions',dataset:'Brownfields',svc:'https://ndep-emap.ndep.nv.gov/arcgis/rest/services/eMap_Services/Brownfields/FeatureServer',manual:'https://ndep.nv.gov'}
  ],
  NM:[
-  {agency:'NM Environment Dept., Petroleum Storage Tank Bureau',dataset:'Leaking petroleum storage tank sites',svc:NMED+'pstb/leaking_petroleum_storage_tank_sites/MapServer'},
-  {agency:'NM Environment Dept., Petroleum Storage Tank Bureau',dataset:'Petroleum storage tank facilities',svc:NMED+'pstb/petroleum_storage_tank_facilities/MapServer'},
-  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Voluntary Remediation Program',svc:NMED+'gwqb/voluntary_remediation_program/MapServer'},
-  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Brownfields',svc:NMED+'gwqb/brownfields/MapServer'},
-  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Ground water discharge permits',svc:NMED+'gwqb/ground_water_discharge_permits/MapServer'},
-  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Abandoned uranium mines',svc:NMED+'gwqb/aum/MapServer'},
-  {agency:'NM Environment Dept., Hazardous Waste Bureau',dataset:'Hazardous waste facilities',svc:NMED+'hwb/hazardous_waste_facilities/MapServer'},
-  {agency:'NM Environment Dept., Hazardous Waste Bureau',dataset:'RCRA areas',svc:NMED+'hwb/rcra_areas/MapServer',poly:true}
+  {agency:'NM Environment Dept., Petroleum Storage Tank Bureau',dataset:'Leaking petroleum storage tank sites',svc:NMED+'pstb/leaking_petroleum_storage_tank_sites/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Petroleum Storage Tank Bureau',dataset:'Petroleum storage tank facilities',svc:NMED+'pstb/petroleum_storage_tank_facilities/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Voluntary Remediation Program',svc:NMED+'gwqb/voluntary_remediation_program/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Brownfields',svc:NMED+'gwqb/brownfields/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Ground water discharge permits',svc:NMED+'gwqb/ground_water_discharge_permits/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Ground Water Quality Bureau',dataset:'Abandoned uranium mines',svc:NMED+'gwqb/aum/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Hazardous Waste Bureau',dataset:'Hazardous waste facilities',svc:NMED+'hwb/hazardous_waste_facilities/MapServer',manual:'https://www.env.nm.gov'},
+  {agency:'NM Environment Dept., Hazardous Waste Bureau',dataset:'RCRA areas',svc:NMED+'hwb/rcra_areas/MapServer',poly:true,manual:'https://www.env.nm.gov'}
  ]
 };
 const EMEF={agency:'U.S. EPA (Envirofacts / Facility Registry Service map service)',dataset:'EPA-regulated facilities by program (Superfund, hazardous waste, toxic releases, air, water dischargers, brownfields)',svc:'https://geopub.epa.gov/arcgis/rest/services/EMEF/efpoints/MapServer',manual:'https://echo.epa.gov/facilities/facility-search'};
-const USTF={agency:'U.S. EPA Office of Underground Storage Tanks (UST Finder)',dataset:'National UST facilities and releases (state data compiled 2018–2021)',svc:'https://services.arcgis.com/cJ9YHowT8TU7DUyn/ArcGIS/rest/services/UST_Finder_Feature_Layer_2/FeatureServer',filter:l=>/point/i.test(l.geometryType||'point')&&!/county/i.test(l.name)};
+const USTF={agency:'U.S. EPA Office of Underground Storage Tanks (UST Finder)',dataset:'National UST facilities and releases (state data compiled 2018–2021)',svc:'https://services.arcgis.com/cJ9YHowT8TU7DUyn/ArcGIS/rest/services/UST_Finder_Feature_Layer_2/FeatureServer',filter:l=>/point/i.test(l.geometryType||'point')&&!/county/i.test(l.name),manual:'https://www.epa.gov/ust/ust-finder'};
 const PGM={SEMS:'Superfund (SEMS)',CERCLIS:'Superfund (CERCLIS)',RCRAINFO:'Hazardous waste (RCRA)',TRIS:'Toxics Release Inventory',TRI:'Toxics Release Inventory',ACRES:'Brownfields (ACRES)',NPDES:'Water discharge permit (NPDES)',ICIS:'Enforcement / permits (ICIS)','ICIS-AIR':'Air (ICIS-Air)',AIRS:'Air (AIRS)','AIR':'Air',AFS:'Air (AFS)',EIS:'Air emissions inventory',RMP:'Risk Management Plan',SDWIS:'Drinking water system',TSCA:'Toxic Substances Control Act',FFDOCKET:'Federal facility docket',BR:'Biennial hazardous waste report',CEDRI:'Air emissions reporting',EGRID:'Power plant (eGRID)',GHG:'Greenhouse gas reporting',E_GGRT:'Greenhouse gas reporting',OTAQREG:'Fuel registration',FIS:'Pesticides (FIFRA)',SSTS:'Pesticide producer',LUST:'Leaking UST',UST:'Underground storage tank',STATE:'State program',NCDB:'Compliance (NCDB)',PDS:'Permit data system'};
 const band=m=>m<=MI2M/8?'≤1/8 mi':m<=MI2M/4?'1/8–1/4 mi':m<=MI2M/2?'1/4–1/2 mi':m<=MI2M?'1/2–1 mi':'>1 mi';
-const EN={name:['primary_name','name','facilityname','facility_name','site_name','sitename','business_name','businessname','site___facility_name','site_facility_name','place_name','placename','sitename1','site','facility','fac_name'],
- id:['registry_id','global_id','facility_id','lust_id','envirostor_id','site_id','siteid','sitenumber','placeid','place_id','registry_id','id_number','permit_no','permit','case_number','case_no','eventid','altsiteid','release_id','fac_id'],
+const EN={name:['business_n','primary_name','name','facilityname','facility_name','site_name','sitename','business_name','businessname','site___facility_name','site_facility_name','place_name','placename','sitename1','site','facility','fac_name'],
+ id:['registry_id','global_id','estor_id','facility_id','lust_id','envirostor_id','site_id','siteid','sitenumber','placeid','place_id','registry_id','id_number','permit_no','permit','case_number','case_no','eventid','altsiteid','release_id','fac_id'],
  type:['site_type','sitetype','case_type','program','program_type','type','category','eventtypecategory','facility_type','site_type_name','media'],
  status:['status','site_status','sitestatus','facility_status','closurestatus','c_type','case_status','cleanup_status','current_status','statusdesc','status_desc'],
  addr:['location_address','address','facilityaddress','facility_address','site_address','street_address','locationaddress','location_address','street','situs','addr1','address1'],
@@ -898,8 +948,9 @@ const EN={name:['primary_name','name','facilityname','facility_name','site_name'
  date:['reported_date','reportdate','report_date','status_date','closuredate','closure_date','lastupdate','last_update','dateclosed','close_date'],
  subst:['substance','contaminantdesc','contaminants','potential_contaminants_of_concern','contaminant','potential_media_affected']};
 async function envSource(o,ctx){
+ if(o.rows)return o.rows(ctx);
  let svcs=[];
- if(o.org){const j=await getJSON(o.org+'?f=json');svcs=(j.services||[]).filter(v=>/FeatureServer|MapServer/.test(v.type)&&o.match.test(v.name.split('/').pop())).slice(0,5).map(v=>o.org+'/'+v.name.split('/').pop()+'/'+v.type);if(!svcs.length)throw new Error('no matching DTSC services found')}
+ if(o.org){const j=await getJSON(o.org+'?f=json');const all=(j.services||[]).filter(v=>/FeatureServer|MapServer/.test(v.type));const nm=v=>v.name.split('/').pop();let m=all.filter(v=>o.match.test(nm(v)));if(!m.length&&o.match2)m=all.filter(v=>o.match2.test(nm(v))).sort((p,q)=>nm(q).localeCompare(nm(p)));const seen=new Set();svcs=m.filter(v=>{if(seen.has(nm(v)))return false;seen.add(nm(v));return true}).slice(0,5).map(v=>o.org+'/'+nm(v)+'/'+v.type);if(!svcs.length)throw new Error('no matching services found')}
  const rows=[],urls=[],errs=[];
  const run=async(layerUrl,lname)=>{const r=await agsQuery(layerUrl,{lat:ctx.lat,lon:ctx.lon,miles:ctx.er,extra:{maxAllowableOffset:0.00005}});urls.push(r.url);r.features.forEach(f=>{const n=near(f.geometry);if(n&&n.d<=ctx.er*MI2M+1)rows.push({a:f.attributes,n,layer:lname})})};
  if(o.url)await run(o.url,o.dataset);
@@ -909,10 +960,21 @@ async function envSource(o,ctx){
  if(!urls.length&&errs.length)throw errs[0];
  rows.sort((x,y)=>x.n.d-y.n.d);return {rows,url:urls[0]||o.svc||o.url};
 }
-function groupRows(rows){const g=new Map();rows.forEach(x=>{const a=x.a;const k=[pick(a,EN.name),pick(a,EN.id),x.layer,pick(a,EN.status)].join('|');const e=g.get(k);if(e){e.c++;if(x.n.d<e.n.d)e.n=x.n}else g.set(k,{...x,c:1})});return [...g.values()].sort((p,q)=>p.n.d-q.n.d)}
-function envTable(s,rows,cap){
- const G=groupRows(rows);
- s.table(['Name','ID','Type / program','Status','Count','Distance','Dir.','Band','Address','Date','Substance','Layer','Record'],G.slice(0,60).map(x=>{const a=x.a,rid=pick(a,['registry_id']);return [pick(a,EN.name),pick(a,EN.id),pick(a,EN.type),pick(a,EN.status),x.c>1?String(x.c):'',x.n.inside?'site is inside':dist(x.n.d),dirTo(x.n),x.n.inside?'on site':band(x.n.d),[pick(a,EN.addr),pick(a,EN.city)].filter(Boolean).join(', '),ymd(pick(a,EN.date)),pick(a,EN.subst),x.layer,link(pick(a,['url','fac_url','facility_url','link','siteurl','site_url','report_url','weblink']))||(rid?'https://echo.epa.gov/detailed-facility-report?fid='+rid:'')]}),cap+' Identical rows (for example, one row per tank) are combined, with the number shown under Count.'+(G.length>60?' First 60 of '+G.length+' shown.':''));
+function groupRows(rows,o={}){const g=new Map();rows.forEach(x=>{const a=x.a;const k=o.idf?String(o.idf(a)):[pick(a,EN.name),pick(a,EN.id),x.layer,pick(a,EN.status)].join('|');const e=g.get(k);if(e){e.c++;if(x.n.d<e.n.d)e.n=x.n}else g.set(k,{...x,c:1})});return [...g.values()].sort((p,q)=>p.n.d-q.n.d)}
+const ECHO='https://echo.epa.gov/detailed-facility-report?fid=';
+function recOf(a,o,ctx){
+ if(o.rec){const r=o.rec(a);if(r)return r}
+ const u=link(pick(a,['url','fac_url','facility_url','link','siteurl','site_url','report_url','weblink','profile_url','envirostor_url']));if(u)return u;
+ for(const v of Object.values(a))if(typeof v==='string'&&/^https?:\/\/\S+$/i.test(v.trim())&&!/\.(png|jpe?g|gif)$/i.test(v.trim()))return v.trim();
+ const rid=pick(a,['registry_id']);if(rid)return ECHO+rid;
+ if(ctx&&ctx.state==='CA')for(const v of Object.values(a)){const m=String(v??'').trim().match(/^CA(T\d{10})$/i);if(m)return GT_PROFILE+m[1].toUpperCase()}
+ return o.manual||'';
+}
+function envFields(x,o,ctx){const a=x.a;return {name:(o.nm&&o.nm(a))||pick(a,EN.name),id:(o.idf&&o.idf(a))||pick(a,EN.id),type:(o.kind&&o.kind(a))||pick(a,EN.type),status:pick(a,EN.status),addr:(o.addr&&o.addr(a))||[pick(a,EN.addr),pick(a,EN.city)].filter(Boolean).join(', '),date:ymd((o.date&&o.date(a))||pick(a,EN.date)),subst:(o.subst&&o.subst(a))||pick(a,EN.subst),rec:recOf(a,o,ctx)}}
+function envTable(s,rows,cap,o,ctx){
+ const G=groupRows(rows,o);
+ s.table(['Name','ID','Type / program','Status','Count','Distance','Dir.','Band','Address','Date','Substance','Layer','Record'],G.slice(0,60).map(x=>{const f=envFields(x,o,ctx);return [f.name,f.id,f.type,f.status,x.c>1?String(x.c):'',x.n.inside?'site is inside':dist(x.n.d),dirTo(x.n),x.n.inside?'on site':band(x.n.d),f.addr,f.date,f.subst,x.layer,f.rec]}),cap+' Identical rows (for example, one row per tank) are combined, with the number shown under Count. Where a record has no page of its own, the link goes to the agency\'s search site.'+(G.length>60?' First 60 of '+G.length+' shown; the full list is in Records .csv.':''));
+ G.forEach(x=>{const f=envFields(x,o,ctx);ctx.envRows.push([o.dataset,x.layer,f.name,f.id,f.type,f.status,x.c,(x.n.d/MI2M).toFixed(3),dirTo(x.n),x.n.inside?'on site':band(x.n.d),f.addr,f.date,f.subst,f.rec,x.sum||''])});
  return G.length;
 }
 async function frs(ctx){
@@ -926,7 +988,7 @@ async function frs(ctx){
 async function secEnv(ctx){
  const s=new Sec('Environmental records');
  s.note('Search radius for records: '+ctx.er+' mi. ASTM E1527-21 sets different minimum search distances for different record types, so review each list against your scope.');
- let total=0,onsite=0;
+ let total=0,onsite=0;ctx.envRows=[];
  s.h('EPA Facility Registry Service: regulated facilities and programs');
  try{
   const r=await frs(ctx);
@@ -937,6 +999,7 @@ async function secEnv(ctx){
   const key=['SEMS','CERCLIS','RCRAINFO','ACRES','TRIS','RMP','LUST'].filter(k=>cnt[k]);
   if(key.length)s.kv('Key programs present',key.map(k=>(PGM[k]||k)+': '+cnt[k]).join('; '),'REPORTED');
   if(r.rows.length)s.table(['Facility','Registry ID','Programs','Distance','Dir.','Band','Address','Report'],r.rows.slice(0,80).map(x=>{const f=x.f,id=pick(f,['RegistryId','REGISTRY_ID']);return [pick(f,['FacilityName','PRIMARY_NAME','FACILITY_NAME']),id,x.pg.map(p=>PGM[p]||p).join('; '),dist(x.n.d),dirTo(x.n),band(x.n.d),[pick(f,['LocationAddress','LOCATION_ADDRESS']),pick(f,['CityName','CITY_NAME'])].filter(Boolean).join(', '),'https://echo.epa.gov/detailed-facility-report?fid='+id]}),'REPORTED. Facility points are EPA\'s best-available coordinates and can be approximate. The ECHO report link shows compliance and enforcement history.'+(r.rows.length>80?' First 80 of '+r.rows.length+' shown.':''));
+  r.rows.forEach(x=>{const f=x.f,id=pick(f,['RegistryId','REGISTRY_ID']);ctx.envRows.push(['EPA Facility Registry Service','FRS',pick(f,['FacilityName','PRIMARY_NAME','FACILITY_NAME']),id,x.pg.map(p=>PGM[p]||p).join('; '),'',1,(x.n.d/MI2M).toFixed(3),dirTo(x.n),band(x.n.d),[pick(f,['LocationAddress','LOCATION_ADDRESS']),pick(f,['CityName','CITY_NAME'])].filter(Boolean).join(', '),'','',ECHO+id,''])});
   s.source({agency:'U.S. Environmental Protection Agency',dataset:'Facility Registry Service (FRS) REST API',url:r.url});
  }catch(e){s.note('EPA\'s registry API did not answer a request from this web page ('+e.message+'). EPA facility listings come from EPA\'s Envirofacts map service below instead. Full search with compliance history: https://echo.epa.gov/facilities/facility-search')}
  const list=[EMEF,...(ENV[ctx.state]||[]),USTF];
@@ -946,10 +1009,19 @@ async function secEnv(ctx){
   s.h(o.dataset+' ('+o.agency+')');
   const r=res[i];
   if(r.status!=='fulfilled'){s.fail(o.dataset,r.reason,{agency:o.agency,url:o.svc||o.url||o.org,manual:o.manual});return}
-  const R=r.value.rows;total+=groupRows(R).length;const on=R.filter(x=>x.n.inside||x.n.d<=60);onsite+=on.length;
-  const nG=groupRows(R).length;s.kv('Listings within '+ctx.er+' mi',nG+(nG!==R.length?' ('+R.length+' individual records)':''),'MAPPED');
+  const R=r.value.rows;total+=groupRows(R,o).length;const on=R.filter(x=>x.n.inside||x.n.d<=60);onsite+=on.length;
+  const nG=groupRows(R,o).length;s.kv('Listings within '+ctx.er+' mi',nG+(nG!==R.length?' ('+R.length+' individual records)':''),'MAPPED');
   if(on.length)s.warn(on.length+' record(s) in this list fall on or within about 200 ft of the coordinates'+(o.poly?' (including mapped boundaries that contain the site)':'')+'. Review them first.');
-  if(R.length)envTable(s,R,'REPORTED by the agency. Locations are as mapped by the agency.'+(o===USTF?' UST Finder is a national snapshot of state records from 2018–2021; check the state tank program for current status.':''));
+  if(R.length){
+   if(o.gt){const d=r.value.dtw;R.forEach(x=>{x.sum=gtSummary(x.a,d&&d.by[x.a.global_id])})}
+   const G=groupRows(R,o);const by={};G.forEach(x=>{const k=(o.kind&&o.kind(x.a))||x.layer||'Other';by[k]=(by[k]||0)+1});
+   if(Object.keys(by).length>1)s.kv(o.kind?'By case type':'By program / layer',Object.entries(by).sort((p,q)=>q[1]-p[1]).map(([k,v])=>k+': '+v).join('; '),'REPORTED');
+   envTable(s,R,'REPORTED by the agency. Locations are as mapped by the agency.'+(o===USTF?' UST Finder is a national snapshot of state records from 2018–2021; check the state tank program for current status.':''),o,ctx);
+   if(o.gt){const C=G.filter(x=>/lust|cleanup|military/i.test(String(x.a.case_type||''))).slice(0,25);
+    if(C.length){s.h('GeoTracker case summaries (nearest '+C.length+' cleanup cases)');
+     C.forEach(x=>{const a=x.a;s.p((pick(a,['business_n'])||'Unnamed site')+' · '+a.global_id+' · '+(gtAddr(a)||'no address')+' · '+dist(x.n.d)+' '+dirTo(x.n)+'. '+x.sum+' Record: '+GT_PROFILE+a.global_id,'REPORTED')});
+     s.note('Summaries are built from GeoTracker\'s case fields. Remediation work, reports and correspondence are in the case record (Record link). The "No further action" date is the case closure date where one exists.')}}
+  }
   s.source({agency:o.agency,dataset:o.dataset,url:r.value.url,detail:o.manual?'Agency site: '+o.manual:''});
  });
  ctx.kf.env=String(total)+(onsite?' ('+onsite+' at or near site)':'');
@@ -987,10 +1059,12 @@ async function secHist(ctx){
  const base='https://www.loc.gov/collections/sanborn-maps/?q='+encodeURIComponent(q)+'&fo=json&c=100';
  try{
   let j;try{j=await getJSON(base+(st?'&fa='+encodeURIComponent('location_state:'+st):''),{},40000)}catch(e){j=await getJSON(base,{},40000)}
-  const k=q.toLowerCase();
-  const R=(j.results||[]).filter(x=>{const t=JSON.stringify([x.title,x.location,x.location_city]).toLowerCase();return t.includes(k)&&(!st||t.includes(st)||!(x.location_state))});
+  const k=q.toLowerCase(),cty=String(ctx.county||'').toLowerCase().replace(/ county$/,'');let dropped=0;
+  const R=(j.results||[]).filter(x=>{const t=JSON.stringify([x.title,x.location,x.location_city,x.location_county]).toLowerCase();if(!(t.includes(k)&&(!st||t.includes(st)||!(x.location_state))))return false;
+   const tl=String(x.title||'').toLowerCase(),lc=String(x.location_county||'').toLowerCase();const hasC=/ county| parish/.test(tl)||lc.length>0;const okC=tl.includes(cty+' county')||tl.includes(cty+' parish')||lc.includes(cty);if(cty&&hasC&&!okC){dropped++;return false}return true});
   const L=R.map(x=>({t:x.title,d:x.date||'',u:x.url||x.id||''})).sort((a,b)=>String(a.d).localeCompare(String(b.d)));
-  s.kv('Sanborn atlases found for '+q,String(L.length),'MAPPED');
+  s.kv('Sanborn atlases found for '+q+(cty?' ('+ctx.county+' County)':''),String(L.length),'MAPPED');
+  if(dropped)s.note(dropped+' atlas(es) for places with the same name in other counties were left out.');
   if(L.length)s.table(['Atlas','Date','Link'],L.slice(0,40).map(x=>[x.t,String(x.d).slice(0,10),x.u]),'Public domain scans. Coverage is mostly developed town areas; check whether the site falls on a mapped sheet.');
   else s.note('No digitized Library of Congress Sanborn atlas was found for '+q+'. Other atlases may exist in state archives or with commercial providers.');
   s.source({agency:'Library of Congress',dataset:'Sanborn Maps collection (loc.gov JSON API)',url:base});
@@ -1062,7 +1136,7 @@ function renderText(ctx,secs){
 }
 
 /* ---------- UI ---------- */
-const STEPS=[['ident','Parcel, PLSS and county'],['elev','Elevation and topography'],['soil','Soils (NRCS)'],['geo','Geology and faults'],['wells','Water wells and water quality'],['og','Oil and gas wells'],['hydro','Flood, watershed, streams, wetlands, flow'],['env','Environmental records (EPA and state)'],['hist','Historical topos and Sanborn maps']];
+const STEPS=[['ident','Parcel, PLSS and county'],['elev','Elevation and topography'],['soil','Soils (NRCS)'],['geo','Geology'],['wells','Water wells and water quality'],['og','Oil and gas wells'],['hydro','Flood, watershed, streams, wetlands, flow'],['env','Environmental records (EPA and state)'],['hist','Historical topos and Sanborn maps']];
 const LABEL={run:'working…',done:'done',partial:'partial',failed:'not retrieved'};
 function mark(id,st){const el=$('st-'+id);if(el){el.className='s-'+st;el.textContent=LABEL[st]||st}}
 let LAST=null;
@@ -1101,6 +1175,7 @@ const fname=ext=>LAST?'physical-setting_'+LAST.ctx.lat.toFixed(5)+'_'+LAST.ctx.l
 function download(name,text,type){const b=new Blob([text],{type});const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)}
 $('copy').addEventListener('click',async()=>{if(!LAST)return;try{await navigator.clipboard.writeText(LAST.text);$('copy').textContent='Copied'}catch(e){$('copy').textContent='Copy failed'}setTimeout(()=>$('copy').textContent='Copy report',2000)});
 $('dl').addEventListener('click',()=>{if(LAST)download(fname('txt'),LAST.text,'text/plain')});
+$('envcsv').addEventListener('click',()=>{if(!LAST)return;const rows=[['Source','Layer','Name','ID','Type / program','Status','Count','Distance (mi)','Direction','Band','Address','Date','Substance','Record link','Case summary'],...(LAST.ctx.envRows||[])];download(fname('records.csv').replace('.records.csv','_records.csv'),rows.map(r=>r.map(c=>'"'+String(c??'').replace(/"/g,'""')+'"').join(',')).join('\n'),'text/csv')});
 $('csv').addEventListener('click',()=>{if(!LAST)return;const rows=[['Source','ID','Registry ID','Distance (mi)','Type','Use','Well depth (ft)','Depth to water, measured (ft)','Water-level elev (ft)','Land-surface alt (ft)','Date (last WL or installed)','Driller water level (ft)'],...(LAST.ctx.wellRows||[])];download(fname('csv'),rows.map(r=>r.map(c=>'"'+String(c??'').replace(/"/g,'""')+'"').join(',')).join('\n'),'text/csv')});
 }
 </script>
